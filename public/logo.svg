@@ -1,0 +1,14 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="clonear-gradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#5E6AD2"/>
+      <stop offset="100%" style="stop-color:#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer ring (C shape) -->
+  <path d="M16 2C8.268 2 2 8.268 2 16s6.268 14 14 14c3.866 0 7.389-1.568 9.93-4.1l-2.83-2.83A10.002 10.002 0 0116 26c-5.523 0-10-4.477-10-10S10.477 6 16 6a9.97 9.97 0 017.1 2.93l2.83-2.83A13.953 13.953 0 0016 2z" fill="url(#clonear-gradient)"/>
+  <!-- Inner motion lines -->
+  <rect x="14" y="10" width="10" height="3" rx="1.5" fill="url(#clonear-gradient)" opacity="0.9"/>
+  <rect x="14" y="14.5" width="12" height="3" rx="1.5" fill="url(#clonear-gradient)"/>
+  <rect x="14" y="19" width="8" height="3" rx="1.5" fill="url(#clonear-gradient)" opacity="0.9"/>
+</svg>
