@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import * as schema from '@/lib/db/schema';
 
 export async function GET() {
-  const db = getDb();
-  const labels = db.prepare('SELECT * FROM labels').all();
+  const labels = await db.select().from(schema.labels);
   return NextResponse.json(labels);
 }
 
@@ -19,14 +19,17 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const db = getDb();
     const id = generateId();
 
-    db.prepare(
-      `INSERT INTO labels (id, name, color, team_id) VALUES (?, ?, ?, ?)`
-    ).run(id, name, color, team_id || null);
-
-    const label = db.prepare('SELECT * FROM labels WHERE id = ?').get(id);
+    const [label] = await db
+      .insert(schema.labels)
+      .values({
+        id,
+        name,
+        color,
+        team_id: team_id || null,
+      })
+      .returning();
 
     return NextResponse.json(label, { status: 201 });
   } catch (error) {

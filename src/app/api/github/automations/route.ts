@@ -1,16 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
-
-interface AutomationRow {
-  team_id: string;
-  auto_assign_on_branch: number;
-  auto_progress_on_branch: number;
-  auto_done_on_merge: number;
-}
+import { db } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 // GET: Get automation settings for a team
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const { searchParams } = new URL(request.url);
   const teamId = searchParams.get('teamId');
 
@@ -19,14 +13,17 @@ export async function GET(request: NextRequest) {
   }
 
   // Check if team exists
-  const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+  const team = await db.query.teams.findFirst({
+    where: eq(schema.teams.id, teamId),
+    columns: { id: true },
+  });
   if (!team) {
     return NextResponse.json({ error: 'Team not found' }, { status: 404 });
   }
 
-  const automation = db.prepare(`
-    SELECT * FROM github_automations WHERE team_id = ?
-  `).get(teamId) as AutomationRow | undefined;
+  const automation = await db.query.githubAutomations.findFirst({
+    where: eq(schema.githubAutomations.team_id, teamId),
+  });
 
   // Return defaults if no settings exist
   if (!automation) {
@@ -40,16 +37,15 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     teamId: automation.team_id,
-    autoAssignOnBranch: !!automation.auto_assign_on_branch,
-    autoProgressOnBranch: !!automation.auto_progress_on_branch,
-    autoDoneOnMerge: !!automation.auto_done_on_merge,
+    autoAssignOnBranch: automation.auto_assign_on_branch,
+    autoProgressOnBranch: automation.auto_progress_on_branch,
+    autoDoneOnMerge: automation.auto_done_on_merge,
   });
 }
 
 // PUT: Update automation settings for a team
 export async function PUT(request: NextRequest) {
   try {
-    const db = getDb();
     const body = await request.json();
     const { teamId, autoAssignOnBranch, autoProgressOnBranch, autoDoneOnMerge } = body;
 
@@ -58,41 +54,38 @@ export async function PUT(request: NextRequest) {
     }
 
     // Check if team exists
-    const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+    const team = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, teamId),
+      columns: { id: true },
+    });
     if (!team) {
       return NextResponse.json({ error: 'Team not found' }, { status: 404 });
     }
 
     // Check if settings already exist
-    const existing = db.prepare(`
-      SELECT team_id FROM github_automations WHERE team_id = ?
-    `).get(teamId);
+    const existing = await db.query.githubAutomations.findFirst({
+      where: eq(schema.githubAutomations.team_id, teamId),
+      columns: { team_id: true },
+    });
 
     if (existing) {
       // Update existing settings
-      db.prepare(`
-        UPDATE github_automations
-        SET auto_assign_on_branch = ?,
-            auto_progress_on_branch = ?,
-            auto_done_on_merge = ?
-        WHERE team_id = ?
-      `).run(
-        autoAssignOnBranch ? 1 : 0,
-        autoProgressOnBranch ? 1 : 0,
-        autoDoneOnMerge ? 1 : 0,
-        teamId
-      );
+      await db
+        .update(schema.githubAutomations)
+        .set({
+          auto_assign_on_branch: !!autoAssignOnBranch,
+          auto_progress_on_branch: !!autoProgressOnBranch,
+          auto_done_on_merge: !!autoDoneOnMerge,
+        })
+        .where(eq(schema.githubAutomations.team_id, teamId));
     } else {
       // Insert new settings
-      db.prepare(`
-        INSERT INTO github_automations (team_id, auto_assign_on_branch, auto_progress_on_branch, auto_done_on_merge)
-        VALUES (?, ?, ?, ?)
-      `).run(
-        teamId,
-        autoAssignOnBranch ? 1 : 0,
-        autoProgressOnBranch ? 1 : 0,
-        autoDoneOnMerge ? 1 : 0
-      );
+      await db.insert(schema.githubAutomations).values({
+        team_id: teamId,
+        auto_assign_on_branch: !!autoAssignOnBranch,
+        auto_progress_on_branch: !!autoProgressOnBranch,
+        auto_done_on_merge: !!autoDoneOnMerge,
+      });
     }
 
     return NextResponse.json({

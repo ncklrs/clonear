@@ -1,71 +1,85 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, and, or, like, desc, sql, inArray } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `
-    SELECT
-      p.*,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id) as milestone_count,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id AND completed_at IS NOT NULL) as completed_milestone_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id) as issue_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id AND status = 'done') as completed_issue_count,
-      (SELECT COUNT(*) FROM project_documents WHERE project_id = p.id) as document_count,
-      i.name as initiative_name,
-      i.color as initiative_color,
-      u.name as lead_name,
-      u.email as lead_email
-    FROM projects p
-    LEFT JOIN initiatives i ON p.initiative_id = i.id
-    LEFT JOIN users u ON p.lead_id = u.id
-    WHERE 1=1
-  `;
-  const params: unknown[] = [];
-
   const status = searchParams.get('status');
+  const health = searchParams.get('health');
+  const teamId = searchParams.get('team_id');
+  const initiativeId = searchParams.get('initiative_id');
+  const leadId = searchParams.get('lead_id');
+  const search = searchParams.get('search');
+
+  // Build conditions array
+  const conditions = [];
+
   if (status) {
     const statuses = status.split(',');
-    query += ` AND p.status IN (${statuses.map(() => '?').join(',')})`;
-    params.push(...statuses);
+    conditions.push(inArray(schema.projects.status, statuses));
   }
 
-  const health = searchParams.get('health');
   if (health) {
     const healths = health.split(',');
-    query += ` AND p.health IN (${healths.map(() => '?').join(',')})`;
-    params.push(...healths);
+    conditions.push(inArray(schema.projects.health, healths));
   }
 
-  const teamId = searchParams.get('team_id');
   if (teamId) {
-    query += ` AND p.team_id = ?`;
-    params.push(teamId);
+    conditions.push(eq(schema.projects.team_id, teamId));
   }
 
-  const initiativeId = searchParams.get('initiative_id');
   if (initiativeId) {
-    query += ` AND p.initiative_id = ?`;
-    params.push(initiativeId);
+    conditions.push(eq(schema.projects.initiative_id, initiativeId));
   }
 
-  const leadId = searchParams.get('lead_id');
   if (leadId) {
-    query += ` AND p.lead_id = ?`;
-    params.push(leadId);
+    conditions.push(eq(schema.projects.lead_id, leadId));
   }
 
-  const search = searchParams.get('search');
   if (search) {
-    query += ` AND (p.name LIKE ? OR p.description LIKE ?)`;
     const searchTerm = `%${search}%`;
-    params.push(searchTerm, searchTerm);
+    conditions.push(
+      or(
+        like(schema.projects.name, searchTerm),
+        like(schema.projects.description, searchTerm)
+      )
+    );
   }
 
-  query += ` ORDER BY p.created_at DESC`;
-
-  const projects = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+  const projects = await db
+    .select({
+      id: schema.projects.id,
+      name: schema.projects.name,
+      description: schema.projects.description,
+      icon: schema.projects.icon,
+      color: schema.projects.color,
+      status: schema.projects.status,
+      start_date: schema.projects.start_date,
+      target_date: schema.projects.target_date,
+      health: schema.projects.health,
+      progress: schema.projects.progress,
+      lead_id: schema.projects.lead_id,
+      team_id: schema.projects.team_id,
+      initiative_id: schema.projects.initiative_id,
+      created_at: schema.projects.created_at,
+      updated_at: schema.projects.updated_at,
+      milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id})`,
+      completed_milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id} AND completed_at IS NOT NULL)`,
+      issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id})`,
+      completed_issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id} AND status = 'done')`,
+      document_count: sql<number>`(SELECT COUNT(*) FROM project_documents WHERE project_id = ${schema.projects.id})`,
+      initiative_name: schema.initiatives.name,
+      initiative_color: schema.initiatives.color,
+      lead_name: schema.users.name,
+      lead_email: schema.users.email,
+    })
+    .from(schema.projects)
+    .leftJoin(schema.initiatives, eq(schema.projects.initiative_id, schema.initiatives.id))
+    .leftJoin(schema.users, eq(schema.projects.lead_id, schema.users.id))
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(schema.projects.created_at));
 
   const transformed = projects.map(project => ({
     ...project,
@@ -85,57 +99,66 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
   // Default team_id to the first team
-  const team = db.prepare('SELECT id FROM teams LIMIT 1').get() as { id: string } | undefined;
+  const team = await db.query.teams.findFirst({
+    columns: { id: true }
+  });
   const teamId = body.team_id || team?.id;
 
-  db.prepare(`
-    INSERT INTO projects (
-      id, name, description, icon, color, status, start_date, target_date,
-      health, progress, lead_id, team_id, initiative_id, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  const [inserted] = await db.insert(schema.projects).values({
     id,
-    body.name,
-    body.description || null,
-    body.icon || null,
-    body.color || '#6366f1',
-    body.status || 'planned',
-    body.start_date || null,
-    body.target_date || null,
-    body.health || 'on_track',
-    body.progress || 0,
-    body.lead_id || null,
-    teamId,
-    body.initiative_id || null,
-    now,
-    now
-  );
+    name: body.name,
+    description: body.description || null,
+    icon: body.icon || null,
+    color: body.color || '#6366f1',
+    status: body.status || 'planned',
+    start_date: body.start_date || null,
+    target_date: body.target_date || null,
+    health: body.health || 'on_track',
+    progress: body.progress || 0,
+    lead_id: body.lead_id || null,
+    team_id: teamId,
+    initiative_id: body.initiative_id || null,
+    created_at: now,
+    updated_at: now,
+  }).returning();
 
-  const project = db.prepare(`
-    SELECT
-      p.*,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id) as milestone_count,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id AND completed_at IS NOT NULL) as completed_milestone_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id) as issue_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id AND status = 'done') as completed_issue_count,
-      (SELECT COUNT(*) FROM project_documents WHERE project_id = p.id) as document_count,
-      i.name as initiative_name,
-      i.color as initiative_color,
-      u.name as lead_name,
-      u.email as lead_email
-    FROM projects p
-    LEFT JOIN initiatives i ON p.initiative_id = i.id
-    LEFT JOIN users u ON p.lead_id = u.id
-    WHERE p.id = ?
-  `).get(id) as Record<string, unknown>;
+  const [project] = await db
+    .select({
+      id: schema.projects.id,
+      name: schema.projects.name,
+      description: schema.projects.description,
+      icon: schema.projects.icon,
+      color: schema.projects.color,
+      status: schema.projects.status,
+      start_date: schema.projects.start_date,
+      target_date: schema.projects.target_date,
+      health: schema.projects.health,
+      progress: schema.projects.progress,
+      lead_id: schema.projects.lead_id,
+      team_id: schema.projects.team_id,
+      initiative_id: schema.projects.initiative_id,
+      created_at: schema.projects.created_at,
+      updated_at: schema.projects.updated_at,
+      milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id})`,
+      completed_milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id} AND completed_at IS NOT NULL)`,
+      issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id})`,
+      completed_issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id} AND status = 'done')`,
+      document_count: sql<number>`(SELECT COUNT(*) FROM project_documents WHERE project_id = ${schema.projects.id})`,
+      initiative_name: schema.initiatives.name,
+      initiative_color: schema.initiatives.color,
+      lead_name: schema.users.name,
+      lead_email: schema.users.email,
+    })
+    .from(schema.projects)
+    .leftJoin(schema.initiatives, eq(schema.projects.initiative_id, schema.initiatives.id))
+    .leftJoin(schema.users, eq(schema.projects.lead_id, schema.users.id))
+    .where(eq(schema.projects.id, id));
 
   const transformed = {
     ...project,

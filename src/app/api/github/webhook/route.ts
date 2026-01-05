@@ -1,27 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface IssueRow {
-  id: string;
-  identifier: string;
-  team_id: string;
-  assignee_id: string | null;
-  status: string;
-}
-
-interface AutomationRow {
-  team_id: string;
-  auto_assign_on_branch: number;
-  auto_progress_on_branch: number;
-  auto_done_on_merge: number;
-}
-
-interface RepoRow {
-  id: string;
-  team_id: string;
-  repo_owner: string;
-  repo_name: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq, and } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 // Helper function to extract issue identifier from branch name or PR title
 function extractIssueIdentifier(text: string): string | null {
@@ -47,7 +27,6 @@ function extractIssueIdentifier(text: string): string | null {
 // POST: Handle GitHub webhook events (simulated)
 export async function POST(request: NextRequest) {
   try {
-    const db = getDb();
     const body = await request.json();
 
     const {
@@ -68,10 +47,12 @@ export async function POST(request: NextRequest) {
     } = body;
 
     // Find the connected repo
-    const repo = db.prepare(`
-      SELECT * FROM github_repos
-      WHERE repo_owner = ? AND repo_name = ?
-    `).get(repoOwner, repoName) as RepoRow | undefined;
+    const repo = await db.query.githubRepos.findFirst({
+      where: and(
+        eq(schema.githubRepos.repo_owner, repoOwner),
+        eq(schema.githubRepos.repo_name, repoName)
+      ),
+    });
 
     if (!repo) {
       return NextResponse.json(
@@ -81,9 +62,9 @@ export async function POST(request: NextRequest) {
     }
 
     // Get automation settings for the team
-    const automation = db.prepare(`
-      SELECT * FROM github_automations WHERE team_id = ?
-    `).get(repo.team_id) as AutomationRow | undefined;
+    const automation = await db.query.githubAutomations.findFirst({
+      where: eq(schema.githubAutomations.team_id, repo.team_id),
+    });
 
     // Try to find the linked issue
     let issueIdentifier: string | null = null;
@@ -97,15 +78,21 @@ export async function POST(request: NextRequest) {
       issueIdentifier = extractIssueIdentifier(commitMessage);
     }
 
-    let issue: IssueRow | undefined;
+    let issue: {
+      id: string;
+      identifier: string;
+      team_id: string;
+      assignee_id: string | null;
+      status: string;
+    } | undefined;
+
     if (issueIdentifier) {
-      issue = db.prepare(`
-        SELECT id, identifier, team_id, assignee_id, status FROM issues
-        WHERE identifier = ?
-      `).get(issueIdentifier) as IssueRow | undefined;
+      issue = await db.query.issues.findFirst({
+        where: eq(schema.issues.identifier, issueIdentifier),
+        columns: { id: true, identifier: true, team_id: true, assignee_id: true, status: true },
+      });
     }
 
-    const now = new Date().toISOString();
     const results: string[] = [];
 
     // Handle different webhook events
@@ -114,16 +101,18 @@ export async function POST(request: NextRequest) {
         // Branch created - could auto-assign or auto-progress
         if (issue && automation) {
           if (automation.auto_assign_on_branch && userId && !issue.assignee_id) {
-            db.prepare(`
-              UPDATE issues SET assignee_id = ?, updated_at = ? WHERE id = ?
-            `).run(userId, now, issue.id);
+            await db
+              .update(schema.issues)
+              .set({ assignee_id: userId, updated_at: new Date() })
+              .where(eq(schema.issues.id, issue.id));
             results.push(`Auto-assigned issue ${issue.identifier} to user`);
           }
 
           if (automation.auto_progress_on_branch && issue.status !== 'in_progress' && issue.status !== 'done') {
-            db.prepare(`
-              UPDATE issues SET status = 'in_progress', updated_at = ? WHERE id = ?
-            `).run(now, issue.id);
+            await db
+              .update(schema.issues)
+              .set({ status: 'in_progress', updated_at: new Date() })
+              .where(eq(schema.issues.id, issue.id));
             results.push(`Auto-moved issue ${issue.identifier} to In Progress`);
           }
         }
@@ -137,51 +126,70 @@ export async function POST(request: NextRequest) {
 
         if (action === 'opened' || action === 'synchronize') {
           // Check if PR exists
-          const existingPr = db.prepare(`
-            SELECT id FROM github_pull_requests
-            WHERE repo_id = ? AND pr_number = ?
-          `).get(repo.id, prNumber);
+          const existingPr = await db.query.githubPullRequests.findFirst({
+            where: and(
+              eq(schema.githubPullRequests.repo_id, repo.id),
+              eq(schema.githubPullRequests.pr_number, prNumber)
+            ),
+            columns: { id: true },
+          });
 
           if (!existingPr && issue) {
             // Create PR link
             const prId = generateId();
-            db.prepare(`
-              INSERT INTO github_pull_requests (id, issue_id, repo_id, pr_number, title, state, branch, url, created_at, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(prId, issue.id, repo.id, prNumber, prTitle, prState || 'open', branch || null, prUrl, now, now);
+            await db.insert(schema.githubPullRequests).values({
+              id: prId,
+              issue_id: issue.id,
+              repo_id: repo.id,
+              pr_number: prNumber,
+              title: prTitle,
+              state: prState || 'open',
+              branch: branch || null,
+              url: prUrl,
+            });
             results.push(`Linked PR #${prNumber} to issue ${issue.identifier}`);
 
             // Auto-progress when PR opened
             if (automation?.auto_progress_on_branch && issue.status !== 'in_progress' && issue.status !== 'done') {
-              db.prepare(`
-                UPDATE issues SET status = 'in_progress', updated_at = ? WHERE id = ?
-              `).run(now, issue.id);
+              await db
+                .update(schema.issues)
+                .set({ status: 'in_progress', updated_at: new Date() })
+                .where(eq(schema.issues.id, issue.id));
               results.push(`Auto-moved issue ${issue.identifier} to In Progress`);
             }
           } else if (existingPr) {
             // Update existing PR
-            db.prepare(`
-              UPDATE github_pull_requests
-              SET title = ?, state = ?, updated_at = ?
-              WHERE repo_id = ? AND pr_number = ?
-            `).run(prTitle, prState || 'open', now, repo.id, prNumber);
+            await db
+              .update(schema.githubPullRequests)
+              .set({ title: prTitle, state: prState || 'open', updated_at: new Date() })
+              .where(
+                and(
+                  eq(schema.githubPullRequests.repo_id, repo.id),
+                  eq(schema.githubPullRequests.pr_number, prNumber)
+                )
+              );
             results.push(`Updated PR #${prNumber}`);
           }
         } else if (action === 'closed' || action === 'merged') {
           // Update PR state
           const newState = prState === 'merged' || action === 'merged' ? 'merged' : 'closed';
-          db.prepare(`
-            UPDATE github_pull_requests
-            SET state = ?, updated_at = ?
-            WHERE repo_id = ? AND pr_number = ?
-          `).run(newState, now, repo.id, prNumber);
+          await db
+            .update(schema.githubPullRequests)
+            .set({ state: newState, updated_at: new Date() })
+            .where(
+              and(
+                eq(schema.githubPullRequests.repo_id, repo.id),
+                eq(schema.githubPullRequests.pr_number, prNumber)
+              )
+            );
           results.push(`Updated PR #${prNumber} to ${newState}`);
 
           // Auto-done on merge
           if (newState === 'merged' && issue && automation?.auto_done_on_merge) {
-            db.prepare(`
-              UPDATE issues SET status = 'done', updated_at = ? WHERE id = ?
-            `).run(now, issue.id);
+            await db
+              .update(schema.issues)
+              .set({ status: 'done', updated_at: new Date() })
+              .where(eq(schema.issues.id, issue.id));
             results.push(`Auto-moved issue ${issue.identifier} to Done`);
           }
         }
@@ -195,16 +203,25 @@ export async function POST(request: NextRequest) {
 
         if (issue) {
           // Check if commit already linked
-          const existingCommit = db.prepare(`
-            SELECT id FROM github_commits WHERE sha = ? AND issue_id = ?
-          `).get(commitSha, issue.id);
+          const existingCommit = await db.query.githubCommits.findFirst({
+            where: and(
+              eq(schema.githubCommits.sha, commitSha),
+              eq(schema.githubCommits.issue_id, issue.id)
+            ),
+            columns: { id: true },
+          });
 
           if (!existingCommit) {
             const commitId = generateId();
-            db.prepare(`
-              INSERT INTO github_commits (id, issue_id, repo_id, sha, message, author, url, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            `).run(commitId, issue.id, repo.id, commitSha, commitMessage, commitAuthor || null, commitUrl, now);
+            await db.insert(schema.githubCommits).values({
+              id: commitId,
+              issue_id: issue.id,
+              repo_id: repo.id,
+              sha: commitSha,
+              message: commitMessage,
+              author: commitAuthor || null,
+              url: commitUrl,
+            });
             results.push(`Linked commit ${commitSha.substring(0, 7)} to issue ${issue.identifier}`);
           }
         }

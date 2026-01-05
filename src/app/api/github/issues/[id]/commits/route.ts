@@ -1,43 +1,41 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface CommitRow {
-  id: string;
-  issue_id: string;
-  repo_id: string;
-  sha: string;
-  message: string;
-  author: string | null;
-  url: string;
-  created_at: string;
-  repo_owner?: string;
-  repo_name?: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq, and, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 // GET: Get all commits linked to an issue
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id: issueId } = await params;
 
   // Check if issue exists
-  const issue = db.prepare('SELECT id FROM issues WHERE id = ?').get(issueId);
+  const issue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, issueId),
+    columns: { id: true },
+  });
   if (!issue) {
     return NextResponse.json({ error: 'Issue not found' }, { status: 404 });
   }
 
-  const commits = db.prepare(`
-    SELECT
-      c.*,
-      r.repo_owner,
-      r.repo_name
-    FROM github_commits c
-    JOIN github_repos r ON r.id = c.repo_id
-    WHERE c.issue_id = ?
-    ORDER BY c.created_at DESC
-  `).all(issueId) as CommitRow[];
+  const commits = await db
+    .select({
+      id: schema.githubCommits.id,
+      issue_id: schema.githubCommits.issue_id,
+      repo_id: schema.githubCommits.repo_id,
+      sha: schema.githubCommits.sha,
+      message: schema.githubCommits.message,
+      author: schema.githubCommits.author,
+      url: schema.githubCommits.url,
+      created_at: schema.githubCommits.created_at,
+      repo_owner: schema.githubRepos.repo_owner,
+      repo_name: schema.githubRepos.repo_name,
+    })
+    .from(schema.githubCommits)
+    .innerJoin(schema.githubRepos, eq(schema.githubRepos.id, schema.githubCommits.repo_id))
+    .where(eq(schema.githubCommits.issue_id, issueId))
+    .orderBy(desc(schema.githubCommits.created_at));
 
   const formattedCommits = commits.map((commit) => ({
     id: commit.id,
@@ -64,7 +62,6 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const db = getDb();
     const { id: issueId } = await params;
     const body = await request.json();
     const { repoId, sha, message, author, url } = body;
@@ -78,26 +75,31 @@ export async function POST(
     }
 
     // Check if issue exists
-    const issue = db.prepare('SELECT id FROM issues WHERE id = ?').get(issueId);
+    const issue = await db.query.issues.findFirst({
+      where: eq(schema.issues.id, issueId),
+      columns: { id: true },
+    });
     if (!issue) {
       return NextResponse.json({ error: 'Issue not found' }, { status: 404 });
     }
 
     // Check if repo exists
-    const repo = db.prepare('SELECT id, repo_owner, repo_name FROM github_repos WHERE id = ?').get(repoId) as {
-      id: string;
-      repo_owner: string;
-      repo_name: string;
-    } | undefined;
+    const repo = await db.query.githubRepos.findFirst({
+      where: eq(schema.githubRepos.id, repoId),
+      columns: { id: true, repo_owner: true, repo_name: true },
+    });
     if (!repo) {
       return NextResponse.json({ error: 'Repository not found' }, { status: 404 });
     }
 
     // Check if commit is already linked (by sha)
-    const existingCommit = db.prepare(`
-      SELECT id FROM github_commits
-      WHERE issue_id = ? AND sha = ?
-    `).get(issueId, sha);
+    const existingCommit = await db.query.githubCommits.findFirst({
+      where: and(
+        eq(schema.githubCommits.issue_id, issueId),
+        eq(schema.githubCommits.sha, sha)
+      ),
+      columns: { id: true },
+    });
 
     if (existingCommit) {
       return NextResponse.json(
@@ -107,22 +109,29 @@ export async function POST(
     }
 
     const id = generateId();
-    const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO github_commits (id, issue_id, repo_id, sha, message, author, url, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, issueId, repoId, sha, message, author || null, url, now);
+    const [createdCommit] = await db
+      .insert(schema.githubCommits)
+      .values({
+        id,
+        issue_id: issueId,
+        repo_id: repoId,
+        sha,
+        message,
+        author: author || null,
+        url,
+      })
+      .returning();
 
     const commit = {
-      id,
-      issueId,
-      repoId,
-      sha,
-      message,
-      author: author || null,
-      url,
-      createdAt: now,
+      id: createdCommit.id,
+      issueId: createdCommit.issue_id,
+      repoId: createdCommit.repo_id,
+      sha: createdCommit.sha,
+      message: createdCommit.message,
+      author: createdCommit.author,
+      url: createdCommit.url,
+      createdAt: createdCommit.created_at,
       repo: {
         id: repo.id,
         repoOwner: repo.repo_owner,

@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { sql } from 'drizzle-orm';
 import type { TimeSeriesDataPoint } from '@/types';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
   const metric = searchParams.get('metric') || 'issue_count';
@@ -14,41 +14,43 @@ export async function GET(request: NextRequest) {
   const projectId = searchParams.get('projectId');
 
   // Build WHERE clause with filters
-  let whereClause = '1=1';
-  const params: unknown[] = [];
+  const conditions: string[] = ['1=1'];
+  const params: Record<string, unknown> = {};
 
   if (teamId) {
-    whereClause += ' AND i.team_id = ?';
-    params.push(teamId);
+    conditions.push('i.team_id = ${teamId}');
+    params.teamId = teamId;
   }
 
   if (projectId) {
-    whereClause += ' AND i.project_id = ?';
-    params.push(projectId);
+    conditions.push('i.project_id = ${projectId}');
+    params.projectId = projectId;
   }
 
   if (startDate) {
-    whereClause += ' AND i.created_at >= ?';
-    params.push(startDate);
+    conditions.push('i.created_at >= ${startDate}::timestamp');
+    params.startDate = startDate;
   }
 
   if (endDate) {
-    whereClause += ' AND i.created_at <= ?';
-    params.push(endDate);
+    conditions.push('i.created_at <= ${endDate}::timestamp');
+    params.endDate = endDate;
   }
 
-  // Determine the date grouping format based on interval
+  const whereClause = conditions.join(' AND ');
+
+  // Determine the date grouping format based on interval (PostgreSQL format)
   let dateFormat: string;
   switch (interval) {
     case 'week':
-      dateFormat = '%Y-W%W';
+      dateFormat = 'IYYY-"W"IW'; // ISO week format
       break;
     case 'month':
-      dateFormat = '%Y-%m';
+      dateFormat = 'YYYY-MM';
       break;
     case 'day':
     default:
-      dateFormat = '%Y-%m-%d';
+      dateFormat = 'YYYY-MM-DD';
       break;
   }
 
@@ -80,32 +82,39 @@ export async function GET(request: NextRequest) {
     // Special query for completed issues that uses activity timestamp
     query = `
       SELECT
-        strftime('${dateFormat}', ${dateColumn}) as date,
+        TO_CHAR(${dateColumn}, '${dateFormat}') as date,
         ${metricSelect} as value
       FROM issues i
       LEFT JOIN activities a ON a.issue_id = i.id
         AND a.field = 'status'
         AND a.new_value = 'done'
       WHERE ${whereClause}${additionalWhere}
-      GROUP BY strftime('${dateFormat}', ${dateColumn})
+      GROUP BY TO_CHAR(${dateColumn}, '${dateFormat}')
       ORDER BY date ASC
     `;
   } else {
     query = `
       SELECT
-        strftime('${dateFormat}', ${dateColumn}) as date,
+        TO_CHAR(${dateColumn}, '${dateFormat}') as date,
         ${metricSelect} as value
       FROM issues i
       WHERE ${whereClause}${additionalWhere}
-      GROUP BY strftime('${dateFormat}', ${dateColumn})
+      GROUP BY TO_CHAR(${dateColumn}, '${dateFormat}')
       ORDER BY date ASC
     `;
   }
 
-  const results = db.prepare(query).all(...params) as Array<{ date: string; value: number }>;
+  // Replace placeholders with values
+  const finalQuery = query.replace(/\$\{(\w+)\}/g, (_, key) => {
+    const value = params[key];
+    if (typeof value === 'string') return `'${value}'`;
+    return String(value);
+  });
+
+  const results = await db.execute(sql.raw(finalQuery));
 
   // Transform results to ensure proper typing
-  const dataPoints: TimeSeriesDataPoint[] = results.map(row => ({
+  const dataPoints: TimeSeriesDataPoint[] = (results as unknown as Array<{ date: string; value: string }>).map(row => ({
     date: row.date,
     value: Number(row.value),
   }));

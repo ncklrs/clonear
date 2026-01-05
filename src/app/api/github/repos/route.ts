@@ -1,18 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface GitHubRepoRow {
-  id: string;
-  team_id: string;
-  repo_owner: string;
-  repo_name: string;
-  installation_id: string | null;
-  created_at: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 // GET: List all connected GitHub repos for a team
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const { searchParams } = new URL(request.url);
   const teamId = searchParams.get('teamId');
 
@@ -20,11 +12,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'teamId is required' }, { status: 400 });
   }
 
-  const repos = db.prepare(`
-    SELECT * FROM github_repos
-    WHERE team_id = ?
-    ORDER BY created_at DESC
-  `).all(teamId) as GitHubRepoRow[];
+  const repos = await db
+    .select()
+    .from(schema.githubRepos)
+    .where(eq(schema.githubRepos.team_id, teamId))
+    .orderBy(desc(schema.githubRepos.created_at));
 
   const formattedRepos = repos.map((repo) => ({
     id: repo.id,
@@ -41,7 +33,6 @@ export async function GET(request: NextRequest) {
 // POST: Connect a new GitHub repo
 export async function POST(request: NextRequest) {
   try {
-    const db = getDb();
     const body = await request.json();
     const { teamId, repoOwner, repoName, installationId } = body;
 
@@ -53,16 +44,24 @@ export async function POST(request: NextRequest) {
     }
 
     // Check if team exists
-    const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+    const team = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, teamId),
+      columns: { id: true },
+    });
     if (!team) {
       return NextResponse.json({ error: 'Team not found' }, { status: 404 });
     }
 
     // Check if repo is already connected
-    const existingRepo = db.prepare(`
-      SELECT id FROM github_repos
-      WHERE team_id = ? AND repo_owner = ? AND repo_name = ?
-    `).get(teamId, repoOwner, repoName);
+    const existingRepo = await db.query.githubRepos.findFirst({
+      where: (repos, { and, eq }) =>
+        and(
+          eq(repos.team_id, teamId),
+          eq(repos.repo_owner, repoOwner),
+          eq(repos.repo_name, repoName)
+        ),
+      columns: { id: true },
+    });
 
     if (existingRepo) {
       return NextResponse.json(
@@ -72,20 +71,27 @@ export async function POST(request: NextRequest) {
     }
 
     const id = generateId();
-    const now = new Date().toISOString();
 
-    db.prepare(`
-      INSERT INTO github_repos (id, team_id, repo_owner, repo_name, installation_id, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, teamId, repoOwner, repoName, installationId || null, now);
+    await db.insert(schema.githubRepos).values({
+      id,
+      team_id: teamId,
+      repo_owner: repoOwner,
+      repo_name: repoName,
+      installation_id: installationId || null,
+    });
+
+    const [createdRepo] = await db
+      .select()
+      .from(schema.githubRepos)
+      .where(eq(schema.githubRepos.id, id));
 
     const repo = {
-      id,
-      teamId,
-      repoOwner,
-      repoName,
-      installationId: installationId || null,
-      createdAt: now,
+      id: createdRepo.id,
+      teamId: createdRepo.team_id,
+      repoOwner: createdRepo.repo_owner,
+      repoName: createdRepo.repo_name,
+      installationId: createdRepo.installation_id,
+      createdAt: createdRepo.created_at,
     };
 
     return NextResponse.json(repo, { status: 201 });

@@ -1,17 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId, getNextIdentifier } from '@/lib/db';
+import { db, generateId, getNextIdentifier } from '@/lib/db';
+import { eq, sql, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
   const body = await request.json();
-  const now = new Date().toISOString();
 
   // Get the ask
-  const ask = db.prepare('SELECT * FROM asks WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const ask = await db.query.asks.findFirst({
+    where: eq(schema.asks.id, id),
+  });
 
   if (!ask) {
     return NextResponse.json({ error: 'Ask not found' }, { status: 404 });
@@ -23,51 +25,56 @@ export async function POST(
 
   // Create a new issue from the ask
   const issueId = generateId();
-  const teamId = (ask.team_id as string) || 'team-1';
-  const identifier = getNextIdentifier(teamId);
+  const teamId = ask.team_id || 'team-1';
+  const identifier = await getNextIdentifier(teamId);
 
-  const maxOrder = db.prepare('SELECT MAX(sort_order) as max FROM issues').get() as { max: number | null };
-  const sortOrder = (maxOrder.max ?? -1) + 1;
+  // Get max sort_order
+  const [maxOrderResult] = await db
+    .select({ max: sql<number>`MAX(${schema.issues.sort_order})` })
+    .from(schema.issues);
+  const sortOrder = (maxOrderResult?.max ?? -1) + 1;
 
-  db.prepare(`
-    INSERT INTO issues (id, identifier, title, description, status, priority, assignee_id, project_id, team_id, sort_order, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    issueId,
+  // Insert the new issue
+  await db.insert(schema.issues).values({
+    id: issueId,
     identifier,
-    ask.title,
-    ask.description || null,
-    body.status || 'todo',
-    ask.priority || 'none',
-    body.assignee_id || null,
-    body.project_id || null,
-    teamId,
-    sortOrder,
-    now,
-    now
-  );
+    title: ask.title,
+    description: ask.description || null,
+    status: body.status || 'todo',
+    priority: ask.priority || 'none',
+    assignee_id: body.assignee_id || null,
+    project_id: body.project_id || null,
+    team_id: teamId,
+    sort_order: sortOrder,
+  });
 
   // Update the ask status to accepted and link to issue
-  db.prepare(`
-    UPDATE asks SET status = 'accepted', issue_id = ?, updated_at = ? WHERE id = ?
-  `).run(issueId, now, id);
+  await db
+    .update(schema.asks)
+    .set({ status: 'accepted', issue_id: issueId, updated_at: new Date() })
+    .where(eq(schema.asks.id, id));
 
-  // Get the created issue
-  const issue = db.prepare(`
-    SELECT i.*, GROUP_CONCAT(il.label_id) as label_ids
-    FROM issues i
-    LEFT JOIN issue_labels il ON i.id = il.issue_id
-    WHERE i.id = ?
-    GROUP BY i.id
-  `).get(issueId) as Record<string, unknown>;
+  // Get the created issue with labels
+  const issue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, issueId),
+    with: {
+      labels: {
+        with: {
+          label: true,
+        },
+      },
+    },
+  });
 
-  const updatedAsk = db.prepare('SELECT * FROM asks WHERE id = ?').get(id);
+  const updatedAsk = await db.query.asks.findFirst({
+    where: eq(schema.asks.id, id),
+  });
 
   return NextResponse.json({
     ask: updatedAsk,
     issue: {
       ...issue,
-      labels: issue.label_ids ? (issue.label_ids as string).split(',') : [],
+      labels: issue?.labels?.map((il) => il.label_id) || [],
     },
   });
 }

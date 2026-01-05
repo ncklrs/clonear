@@ -1,50 +1,58 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { sql } from 'drizzle-orm';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
   // Build WHERE clause with filters
-  let whereClause = '1=1';
-  const params: unknown[] = [];
+  const conditions: string[] = ['1=1'];
+  const params: Record<string, unknown> = {};
 
   const teamId = searchParams.get('teamId');
   if (teamId) {
-    whereClause += ' AND i.team_id = ?';
-    params.push(teamId);
+    conditions.push('i.team_id = ${teamId}');
+    params.teamId = teamId;
   }
 
   const projectId = searchParams.get('projectId');
   if (projectId) {
-    whereClause += ' AND i.project_id = ?';
-    params.push(projectId);
+    conditions.push('i.project_id = ${projectId}');
+    params.projectId = projectId;
   }
 
   const assigneeId = searchParams.get('assigneeId');
   if (assigneeId) {
-    whereClause += ' AND i.assignee_id = ?';
-    params.push(assigneeId);
+    conditions.push('i.assignee_id = ${assigneeId}');
+    params.assigneeId = assigneeId;
   }
 
   const startDate = searchParams.get('startDate');
   if (startDate) {
-    whereClause += ' AND i.created_at >= ?';
-    params.push(startDate);
+    conditions.push('i.created_at >= ${startDate}::timestamp');
+    params.startDate = startDate;
   }
 
   const endDate = searchParams.get('endDate');
   if (endDate) {
-    whereClause += ' AND i.created_at <= ?';
-    params.push(endDate);
+    conditions.push('i.created_at <= ${endDate}::timestamp');
+    params.endDate = endDate;
   }
 
   const labels = searchParams.get('labels');
   if (labels) {
     const labelIds = labels.split(',');
-    whereClause += ` AND i.id IN (SELECT issue_id FROM issue_labels WHERE label_id IN (${labelIds.map(() => '?').join(',')}))`;
-    params.push(...labelIds);
+    conditions.push(`i.id IN (SELECT issue_id FROM issue_labels WHERE label_id = ANY(ARRAY[${labelIds.map(id => `'${id}'`).join(',')}]))`);
   }
+
+  const whereClause = conditions.join(' AND ');
+
+  // Helper to replace placeholders
+  const interpolate = (q: string) => q.replace(/\$\{(\w+)\}/g, (_, key) => {
+    const value = params[key];
+    if (typeof value === 'string') return `'${value}'`;
+    return String(value);
+  });
 
   // Query issues with joined data for export
   const query = `
@@ -78,7 +86,7 @@ export async function GET(request: NextRequest) {
     ORDER BY i.created_at DESC
   `;
 
-  const issues = db.prepare(query).all(...params) as Array<{
+  const issues = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{
     id: string;
     identifier: string;
     title: string;

@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
 
-  db.prepare('DELETE FROM ask_channels WHERE id = ?').run(id);
+  await db.delete(schema.askChannels).where(eq(schema.askChannels.id, id));
 
   return NextResponse.json({ success: true });
 }

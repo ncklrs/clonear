@@ -1,34 +1,32 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
-
-interface DocumentRow {
-  id: string;
-  project_id: string;
-  title: string;
-  content: string;
-  created_by: string | null;
-  created_at: string;
-  updated_at: string;
-  creator_name?: string;
-  creator_email?: string;
-}
+import { db } from '@/lib/db';
+import { eq, and } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string; docId: string }> }
 ) {
   const { id: projectId, docId } = await params;
-  const db = getDb();
 
-  const document = db.prepare(`
-    SELECT
-      pd.*,
-      u.name as creator_name,
-      u.email as creator_email
-    FROM project_documents pd
-    LEFT JOIN users u ON pd.created_by = u.id
-    WHERE pd.id = ? AND pd.project_id = ?
-  `).get(docId, projectId) as DocumentRow | undefined;
+  const [document] = await db
+    .select({
+      id: schema.projectDocuments.id,
+      project_id: schema.projectDocuments.project_id,
+      title: schema.projectDocuments.title,
+      content: schema.projectDocuments.content,
+      created_by: schema.projectDocuments.created_by,
+      created_at: schema.projectDocuments.created_at,
+      updated_at: schema.projectDocuments.updated_at,
+      creator_name: schema.users.name,
+      creator_email: schema.users.email,
+    })
+    .from(schema.projectDocuments)
+    .leftJoin(schema.users, eq(schema.projectDocuments.created_by, schema.users.id))
+    .where(and(
+      eq(schema.projectDocuments.id, docId),
+      eq(schema.projectDocuments.project_id, projectId)
+    ));
 
   if (!document) {
     return NextResponse.json({ error: 'Document not found' }, { status: 404 });
@@ -56,46 +54,45 @@ export async function PATCH(
 ) {
   const { id: projectId, docId } = await params;
   const body = await request.json();
-  const db = getDb();
 
   // Check if document exists
-  const existing = db.prepare(
-    'SELECT id FROM project_documents WHERE id = ? AND project_id = ?'
-  ).get(docId, projectId);
+  const existing = await db.query.projectDocuments.findFirst({
+    where: and(
+      eq(schema.projectDocuments.id, docId),
+      eq(schema.projectDocuments.project_id, projectId)
+    ),
+    columns: { id: true },
+  });
 
   if (!existing) {
     return NextResponse.json({ error: 'Document not found' }, { status: 404 });
   }
 
-  const updates: string[] = [];
-  const updateParams: unknown[] = [];
+  const updateData: Partial<typeof schema.projectDocuments.$inferInsert> = {};
 
-  if (body.title !== undefined) {
-    updates.push('title = ?');
-    updateParams.push(body.title);
-  }
-  if (body.content !== undefined) {
-    updates.push('content = ?');
-    updateParams.push(body.content);
+  if (body.title !== undefined) updateData.title = body.title;
+  if (body.content !== undefined) updateData.content = body.content;
+
+  if (Object.keys(updateData).length > 0) {
+    updateData.updated_at = new Date();
+    await db.update(schema.projectDocuments).set(updateData).where(eq(schema.projectDocuments.id, docId));
   }
 
-  if (updates.length > 0) {
-    updates.push('updated_at = ?');
-    updateParams.push(new Date().toISOString());
-    updateParams.push(docId);
-
-    db.prepare(`UPDATE project_documents SET ${updates.join(', ')} WHERE id = ?`).run(...updateParams);
-  }
-
-  const document = db.prepare(`
-    SELECT
-      pd.*,
-      u.name as creator_name,
-      u.email as creator_email
-    FROM project_documents pd
-    LEFT JOIN users u ON pd.created_by = u.id
-    WHERE pd.id = ?
-  `).get(docId) as DocumentRow;
+  const [document] = await db
+    .select({
+      id: schema.projectDocuments.id,
+      project_id: schema.projectDocuments.project_id,
+      title: schema.projectDocuments.title,
+      content: schema.projectDocuments.content,
+      created_by: schema.projectDocuments.created_by,
+      created_at: schema.projectDocuments.created_at,
+      updated_at: schema.projectDocuments.updated_at,
+      creator_name: schema.users.name,
+      creator_email: schema.users.email,
+    })
+    .from(schema.projectDocuments)
+    .leftJoin(schema.users, eq(schema.projectDocuments.created_by, schema.users.id))
+    .where(eq(schema.projectDocuments.id, docId));
 
   return NextResponse.json({
     id: document.id,
@@ -118,18 +115,21 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; docId: string }> }
 ) {
   const { id: projectId, docId } = await params;
-  const db = getDb();
 
   // Check if document exists
-  const document = db.prepare(
-    'SELECT id FROM project_documents WHERE id = ? AND project_id = ?'
-  ).get(docId, projectId);
+  const document = await db.query.projectDocuments.findFirst({
+    where: and(
+      eq(schema.projectDocuments.id, docId),
+      eq(schema.projectDocuments.project_id, projectId)
+    ),
+    columns: { id: true },
+  });
 
   if (!document) {
     return NextResponse.json({ error: 'Document not found' }, { status: 404 });
   }
 
-  db.prepare('DELETE FROM project_documents WHERE id = ?').run(docId);
+  await db.delete(schema.projectDocuments).where(eq(schema.projectDocuments.id, docId));
 
   return NextResponse.json({ success: true });
 }

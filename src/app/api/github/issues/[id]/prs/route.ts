@@ -1,46 +1,44 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, and, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 import { GitHubPRState } from '@/types';
-
-interface PullRequestRow {
-  id: string;
-  issue_id: string;
-  repo_id: string;
-  pr_number: number;
-  title: string;
-  state: string;
-  branch: string | null;
-  url: string;
-  created_at: string;
-  updated_at: string;
-  repo_owner?: string;
-  repo_name?: string;
-}
 
 // GET: Get all PRs linked to an issue
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id: issueId } = await params;
 
   // Check if issue exists
-  const issue = db.prepare('SELECT id FROM issues WHERE id = ?').get(issueId);
+  const issue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, issueId),
+    columns: { id: true },
+  });
   if (!issue) {
     return NextResponse.json({ error: 'Issue not found' }, { status: 404 });
   }
 
-  const prs = db.prepare(`
-    SELECT
-      pr.*,
-      r.repo_owner,
-      r.repo_name
-    FROM github_pull_requests pr
-    JOIN github_repos r ON r.id = pr.repo_id
-    WHERE pr.issue_id = ?
-    ORDER BY pr.created_at DESC
-  `).all(issueId) as PullRequestRow[];
+  const prs = await db
+    .select({
+      id: schema.githubPullRequests.id,
+      issue_id: schema.githubPullRequests.issue_id,
+      repo_id: schema.githubPullRequests.repo_id,
+      pr_number: schema.githubPullRequests.pr_number,
+      title: schema.githubPullRequests.title,
+      state: schema.githubPullRequests.state,
+      branch: schema.githubPullRequests.branch,
+      url: schema.githubPullRequests.url,
+      created_at: schema.githubPullRequests.created_at,
+      updated_at: schema.githubPullRequests.updated_at,
+      repo_owner: schema.githubRepos.repo_owner,
+      repo_name: schema.githubRepos.repo_name,
+    })
+    .from(schema.githubPullRequests)
+    .innerJoin(schema.githubRepos, eq(schema.githubRepos.id, schema.githubPullRequests.repo_id))
+    .where(eq(schema.githubPullRequests.issue_id, issueId))
+    .orderBy(desc(schema.githubPullRequests.created_at));
 
   const formattedPrs = prs.map((pr) => ({
     id: pr.id,
@@ -69,7 +67,6 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const db = getDb();
     const { id: issueId } = await params;
     const body = await request.json();
     const { repoId, prNumber, title, state, branch, url } = body;
@@ -83,26 +80,32 @@ export async function POST(
     }
 
     // Check if issue exists
-    const issue = db.prepare('SELECT id FROM issues WHERE id = ?').get(issueId);
+    const issue = await db.query.issues.findFirst({
+      where: eq(schema.issues.id, issueId),
+      columns: { id: true },
+    });
     if (!issue) {
       return NextResponse.json({ error: 'Issue not found' }, { status: 404 });
     }
 
     // Check if repo exists
-    const repo = db.prepare('SELECT id, repo_owner, repo_name FROM github_repos WHERE id = ?').get(repoId) as {
-      id: string;
-      repo_owner: string;
-      repo_name: string;
-    } | undefined;
+    const repo = await db.query.githubRepos.findFirst({
+      where: eq(schema.githubRepos.id, repoId),
+      columns: { id: true, repo_owner: true, repo_name: true },
+    });
     if (!repo) {
       return NextResponse.json({ error: 'Repository not found' }, { status: 404 });
     }
 
     // Check if PR is already linked
-    const existingPr = db.prepare(`
-      SELECT id FROM github_pull_requests
-      WHERE issue_id = ? AND repo_id = ? AND pr_number = ?
-    `).get(issueId, repoId, prNumber);
+    const existingPr = await db.query.githubPullRequests.findFirst({
+      where: and(
+        eq(schema.githubPullRequests.issue_id, issueId),
+        eq(schema.githubPullRequests.repo_id, repoId),
+        eq(schema.githubPullRequests.pr_number, prNumber)
+      ),
+      columns: { id: true },
+    });
 
     if (existingPr) {
       return NextResponse.json(
@@ -112,25 +115,33 @@ export async function POST(
     }
 
     const id = generateId();
-    const now = new Date().toISOString();
     const prState = state || 'open';
 
-    db.prepare(`
-      INSERT INTO github_pull_requests (id, issue_id, repo_id, pr_number, title, state, branch, url, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, issueId, repoId, prNumber, title, prState, branch || null, url, now, now);
+    const [createdPr] = await db
+      .insert(schema.githubPullRequests)
+      .values({
+        id,
+        issue_id: issueId,
+        repo_id: repoId,
+        pr_number: prNumber,
+        title,
+        state: prState,
+        branch: branch || null,
+        url,
+      })
+      .returning();
 
     const pr = {
-      id,
-      issueId,
-      repoId,
-      prNumber,
-      title,
-      state: prState as GitHubPRState,
-      branch: branch || null,
-      url,
-      createdAt: now,
-      updatedAt: now,
+      id: createdPr.id,
+      issueId: createdPr.issue_id,
+      repoId: createdPr.repo_id,
+      prNumber: createdPr.pr_number,
+      title: createdPr.title,
+      state: createdPr.state as GitHubPRState,
+      branch: createdPr.branch,
+      url: createdPr.url,
+      createdAt: createdPr.created_at,
+      updatedAt: createdPr.updated_at,
       repo: {
         id: repo.id,
         repoOwner: repo.repo_owner,
@@ -154,7 +165,6 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const db = getDb();
     const { id: issueId } = await params;
     const { searchParams } = new URL(request.url);
     const prId = searchParams.get('prId');
@@ -164,10 +174,13 @@ export async function DELETE(
     }
 
     // Check if PR exists and belongs to this issue
-    const pr = db.prepare(`
-      SELECT id FROM github_pull_requests
-      WHERE id = ? AND issue_id = ?
-    `).get(prId, issueId);
+    const pr = await db.query.githubPullRequests.findFirst({
+      where: and(
+        eq(schema.githubPullRequests.id, prId),
+        eq(schema.githubPullRequests.issue_id, issueId)
+      ),
+      columns: { id: true },
+    });
 
     if (!pr) {
       return NextResponse.json(
@@ -176,7 +189,7 @@ export async function DELETE(
       );
     }
 
-    db.prepare('DELETE FROM github_pull_requests WHERE id = ?').run(prId);
+    await db.delete(schema.githubPullRequests).where(eq(schema.githubPullRequests.id, prId));
 
     return NextResponse.json({ success: true });
   } catch (error) {

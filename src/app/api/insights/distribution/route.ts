@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { sql } from 'drizzle-orm';
 import type { DistributionDataPoint } from '@/types';
 import { STATUS_CONFIG, PRIORITY_CONFIG } from '@/types';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
   const metric = searchParams.get('metric') || 'issue_count';
@@ -14,23 +14,25 @@ export async function GET(request: NextRequest) {
   const endDate = searchParams.get('endDate');
 
   // Build WHERE clause with filters
-  let whereClause = '1=1';
-  const params: unknown[] = [];
+  const conditions: string[] = ['1=1'];
+  const params: Record<string, unknown> = {};
 
   if (teamId) {
-    whereClause += ' AND i.team_id = ?';
-    params.push(teamId);
+    conditions.push('i.team_id = ${teamId}');
+    params.teamId = teamId;
   }
 
   if (startDate) {
-    whereClause += ' AND i.created_at >= ?';
-    params.push(startDate);
+    conditions.push('i.created_at >= ${startDate}::timestamp');
+    params.startDate = startDate;
   }
 
   if (endDate) {
-    whereClause += ' AND i.created_at <= ?';
-    params.push(endDate);
+    conditions.push('i.created_at <= ${endDate}::timestamp');
+    params.endDate = endDate;
   }
+
+  const whereClause = conditions.join(' AND ');
 
   // Build the metric selection
   let metricSelect: string;
@@ -48,7 +50,14 @@ export async function GET(request: NextRequest) {
   }
 
   let query: string;
-  let results: Array<{ name: string; value: number; color?: string | null }>;
+  let results: Array<{ name: string; value: string; color?: string | null }>;
+
+  // Helper to replace placeholders
+  const interpolate = (q: string) => q.replace(/\$\{(\w+)\}/g, (_, key) => {
+    const value = params[key];
+    if (typeof value === 'string') return `'${value}'`;
+    return String(value);
+  });
 
   switch (groupBy) {
     case 'status':
@@ -61,7 +70,7 @@ export async function GET(request: NextRequest) {
         GROUP BY i.status
         ORDER BY value DESC
       `;
-      results = db.prepare(query).all(...params) as Array<{ name: string; value: number }>;
+      results = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{ name: string; value: string }>;
       // Add colors from STATUS_CONFIG
       results = results.map(row => ({
         ...row,
@@ -80,7 +89,7 @@ export async function GET(request: NextRequest) {
         GROUP BY i.priority
         ORDER BY value DESC
       `;
-      results = db.prepare(query).all(...params) as Array<{ name: string; value: number }>;
+      results = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{ name: string; value: string }>;
       // Add colors from PRIORITY_CONFIG
       results = results.map(row => ({
         ...row,
@@ -97,10 +106,10 @@ export async function GET(request: NextRequest) {
         FROM issues i
         LEFT JOIN users u ON i.assignee_id = u.id
         WHERE ${whereClause}
-        GROUP BY i.assignee_id
+        GROUP BY i.assignee_id, u.name
         ORDER BY value DESC
       `;
-      results = db.prepare(query).all(...params) as Array<{ name: string; value: number }>;
+      results = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{ name: string; value: string }>;
       break;
 
     case 'project':
@@ -112,10 +121,10 @@ export async function GET(request: NextRequest) {
         FROM issues i
         LEFT JOIN projects p ON i.project_id = p.id
         WHERE ${whereClause}
-        GROUP BY i.project_id
+        GROUP BY i.project_id, p.name, p.color
         ORDER BY value DESC
       `;
-      results = db.prepare(query).all(...params) as Array<{ name: string; value: number; color?: string | null }>;
+      results = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{ name: string; value: string; color?: string | null }>;
       break;
 
     case 'label':
@@ -128,10 +137,10 @@ export async function GET(request: NextRequest) {
         LEFT JOIN issue_labels il ON i.id = il.issue_id
         LEFT JOIN labels l ON il.label_id = l.id
         WHERE ${whereClause}
-        GROUP BY l.id
+        GROUP BY l.id, l.name, l.color
         ORDER BY value DESC
       `;
-      results = db.prepare(query).all(...params) as Array<{ name: string; value: number; color?: string | null }>;
+      results = (await db.execute(sql.raw(interpolate(query)))) as unknown as Array<{ name: string; value: string; color?: string | null }>;
       break;
 
     default:

@@ -1,100 +1,140 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId, getNextIdentifier } from '@/lib/db';
+import { db, generateId, getNextIdentifier } from '@/lib/db';
+import { eq, and, or, like, asc, sql, inArray } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `
-    SELECT i.*, GROUP_CONCAT(il.label_id) as label_ids
-    FROM issues i
-    LEFT JOIN issue_labels il ON i.id = il.issue_id
-    WHERE 1=1
-  `;
-  const params: unknown[] = [];
+  // Build where conditions
+  const conditions: ReturnType<typeof eq>[] = [];
 
   const status = searchParams.get('status');
   if (status) {
     const statuses = status.split(',');
-    query += ` AND i.status IN (${statuses.map(() => '?').join(',')})`;
-    params.push(...statuses);
+    conditions.push(inArray(schema.issues.status, statuses));
   }
 
   const priority = searchParams.get('priority');
   if (priority) {
     const priorities = priority.split(',');
-    query += ` AND i.priority IN (${priorities.map(() => '?').join(',')})`;
-    params.push(...priorities);
+    conditions.push(inArray(schema.issues.priority, priorities));
   }
 
   const assigneeId = searchParams.get('assignee_id');
   if (assigneeId) {
-    query += ` AND i.assignee_id = ?`;
-    params.push(assigneeId);
+    conditions.push(eq(schema.issues.assignee_id, assigneeId));
   }
 
   const projectId = searchParams.get('project_id');
   if (projectId) {
-    query += ` AND i.project_id = ?`;
-    params.push(projectId);
+    conditions.push(eq(schema.issues.project_id, projectId));
   }
 
   const search = searchParams.get('search');
   if (search) {
-    query += ` AND (i.title LIKE ? OR i.description LIKE ? OR i.identifier LIKE ?)`;
     const searchTerm = `%${search}%`;
-    params.push(searchTerm, searchTerm, searchTerm);
+    conditions.push(
+      or(
+        like(schema.issues.title, searchTerm),
+        like(schema.issues.description, searchTerm),
+        like(schema.issues.identifier, searchTerm)
+      )!
+    );
   }
 
-  query += ` GROUP BY i.id ORDER BY i.sort_order ASC`;
+  // Query issues with labels
+  const issues = await db
+    .select({
+      id: schema.issues.id,
+      identifier: schema.issues.identifier,
+      title: schema.issues.title,
+      description: schema.issues.description,
+      status: schema.issues.status,
+      priority: schema.issues.priority,
+      assignee_id: schema.issues.assignee_id,
+      project_id: schema.issues.project_id,
+      cycle_id: schema.issues.cycle_id,
+      team_id: schema.issues.team_id,
+      parent_id: schema.issues.parent_id,
+      due_date: schema.issues.due_date,
+      estimate: schema.issues.estimate,
+      sort_order: schema.issues.sort_order,
+      created_at: schema.issues.created_at,
+      updated_at: schema.issues.updated_at,
+    })
+    .from(schema.issues)
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(asc(schema.issues.sort_order));
 
-  const issues = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+  // Get labels for all issues
+  const issueIds = issues.map(i => i.id);
+  const issueLabelsData = issueIds.length > 0
+    ? await db
+        .select({
+          issue_id: schema.issueLabels.issue_id,
+          label_id: schema.issueLabels.label_id,
+        })
+        .from(schema.issueLabels)
+        .where(inArray(schema.issueLabels.issue_id, issueIds))
+    : [];
+
+  // Group labels by issue
+  const labelsByIssue = new Map<string, string[]>();
+  for (const il of issueLabelsData) {
+    const labels = labelsByIssue.get(il.issue_id) || [];
+    labels.push(il.label_id);
+    labelsByIssue.set(il.issue_id, labels);
+  }
 
   const transformed = issues.map(issue => ({
     ...issue,
-    labels: issue.label_ids ? (issue.label_ids as string).split(',') : [],
+    labels: labelsByIssue.get(issue.id) || [],
   }));
 
   return NextResponse.json(transformed);
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   const id = generateId();
-  const identifier = getNextIdentifier(body.team_id || 'team-1');
-  const now = new Date().toISOString();
+  const identifier = await getNextIdentifier(body.team_id || 'team-1');
+  const now = new Date();
 
-  const maxOrder = db.prepare('SELECT MAX(sort_order) as max FROM issues').get() as { max: number | null };
-  const sortOrder = (maxOrder.max ?? -1) + 1;
+  // Get max sort order
+  const maxOrderResult = await db
+    .select({ max: sql<number>`MAX(${schema.issues.sort_order})` })
+    .from(schema.issues);
+  const sortOrder = (maxOrderResult[0]?.max ?? -1) + 1;
 
-  db.prepare(`
-    INSERT INTO issues (id, identifier, title, description, status, priority, assignee_id, project_id, team_id, sort_order, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    identifier,
-    body.title,
-    body.description || null,
-    body.status || 'backlog',
-    body.priority || 'none',
-    body.assignee_id || null,
-    body.project_id || null,
-    body.team_id || 'team-1',
-    sortOrder,
-    now,
-    now
-  );
+  const [created] = await db
+    .insert(schema.issues)
+    .values({
+      id,
+      identifier,
+      title: body.title,
+      description: body.description || null,
+      status: body.status || 'backlog',
+      priority: body.priority || 'none',
+      assignee_id: body.assignee_id || null,
+      project_id: body.project_id || null,
+      team_id: body.team_id || 'team-1',
+      sort_order: sortOrder,
+      created_at: now,
+      updated_at: now,
+    })
+    .returning();
 
   // Add labels
-  if (body.labels && Array.isArray(body.labels)) {
-    const insertLabel = db.prepare('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)');
-    for (const labelId of body.labels) {
-      insertLabel.run(id, labelId);
-    }
+  if (body.labels && Array.isArray(body.labels) && body.labels.length > 0) {
+    await db.insert(schema.issueLabels).values(
+      body.labels.map((labelId: string) => ({
+        issue_id: id,
+        label_id: labelId,
+      }))
+    );
   }
 
-  const created = db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as Record<string, unknown>;
   return NextResponse.json({ ...created, labels: body.labels || [] });
 }

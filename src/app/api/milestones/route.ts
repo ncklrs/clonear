@@ -1,37 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, asc, isNotNull, isNull, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `
-    SELECT
-      m.*,
-      p.name as project_name,
-      p.color as project_color
-    FROM milestones m
-    LEFT JOIN projects p ON m.project_id = p.id
-    WHERE 1=1
-  `;
-  const params: unknown[] = [];
-
   const projectId = searchParams.get('project_id');
-  if (projectId) {
-    query += ` AND m.project_id = ?`;
-    params.push(projectId);
-  }
-
   const completed = searchParams.get('completed');
-  if (completed === 'true') {
-    query += ` AND m.completed_at IS NOT NULL`;
-  } else if (completed === 'false') {
-    query += ` AND m.completed_at IS NULL`;
+
+  // Build conditions
+  const conditions = [];
+
+  if (projectId) {
+    conditions.push(eq(schema.milestones.project_id, projectId));
   }
 
-  query += ` ORDER BY m.sort_order ASC, m.target_date ASC`;
+  if (completed === 'true') {
+    conditions.push(isNotNull(schema.milestones.completed_at));
+  } else if (completed === 'false') {
+    conditions.push(isNull(schema.milestones.completed_at));
+  }
 
-  const milestones = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+  const milestones = await db
+    .select({
+      id: schema.milestones.id,
+      project_id: schema.milestones.project_id,
+      name: schema.milestones.name,
+      description: schema.milestones.description,
+      target_date: schema.milestones.target_date,
+      completed_at: schema.milestones.completed_at,
+      sort_order: schema.milestones.sort_order,
+      created_at: schema.milestones.created_at,
+      updated_at: schema.milestones.updated_at,
+      project_name: schema.projects.name,
+      project_color: schema.projects.color,
+    })
+    .from(schema.milestones)
+    .leftJoin(schema.projects, eq(schema.milestones.project_id, schema.projects.id))
+    .where(conditions.length > 0 ? sql`${sql.join(conditions, sql` AND `)}` : undefined)
+    .orderBy(asc(schema.milestones.sort_order), asc(schema.milestones.target_date));
 
   const transformed = milestones.map(milestone => ({
     ...milestone,
@@ -46,7 +54,6 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   if (!body.project_id) {
@@ -54,46 +61,56 @@ export async function POST(request: NextRequest) {
   }
 
   // Verify the project exists
-  const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(body.project_id);
+  const project = await db.query.projects.findFirst({
+    where: eq(schema.projects.id, body.project_id),
+    columns: { id: true },
+  });
+
   if (!project) {
     return NextResponse.json({ error: 'Project not found' }, { status: 404 });
   }
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
   // Get the max sort order for this project
-  const maxOrder = db.prepare(
-    'SELECT MAX(sort_order) as max FROM milestones WHERE project_id = ?'
-  ).get(body.project_id) as { max: number | null };
-  const sortOrder = body.sort_order ?? ((maxOrder.max ?? -1) + 1);
+  const [maxOrderResult] = await db
+    .select({ max: sql<number>`MAX(${schema.milestones.sort_order})` })
+    .from(schema.milestones)
+    .where(eq(schema.milestones.project_id, body.project_id));
 
-  db.prepare(`
-    INSERT INTO milestones (
-      id, project_id, name, description, target_date, completed_at, sort_order, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  const maxOrder = maxOrderResult?.max ?? -1;
+  const sortOrder = body.sort_order ?? (maxOrder + 1);
+
+  await db.insert(schema.milestones).values({
     id,
-    body.project_id,
-    body.name,
-    body.description || null,
-    body.target_date || null,
-    body.completed_at || null,
-    sortOrder,
-    now,
-    now
-  );
+    project_id: body.project_id,
+    name: body.name,
+    description: body.description || null,
+    target_date: body.target_date || null,
+    completed_at: body.completed_at || null,
+    sort_order: sortOrder,
+    created_at: now,
+    updated_at: now,
+  });
 
-  const milestone = db.prepare(`
-    SELECT
-      m.*,
-      p.name as project_name,
-      p.color as project_color
-    FROM milestones m
-    LEFT JOIN projects p ON m.project_id = p.id
-    WHERE m.id = ?
-  `).get(id) as Record<string, unknown>;
+  const [milestone] = await db
+    .select({
+      id: schema.milestones.id,
+      project_id: schema.milestones.project_id,
+      name: schema.milestones.name,
+      description: schema.milestones.description,
+      target_date: schema.milestones.target_date,
+      completed_at: schema.milestones.completed_at,
+      sort_order: schema.milestones.sort_order,
+      created_at: schema.milestones.created_at,
+      updated_at: schema.milestones.updated_at,
+      project_name: schema.projects.name,
+      project_color: schema.projects.color,
+    })
+    .from(schema.milestones)
+    .leftJoin(schema.projects, eq(schema.milestones.project_id, schema.projects.id))
+    .where(eq(schema.milestones.id, id));
 
   const transformed = {
     ...milestone,

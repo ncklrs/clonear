@@ -1,46 +1,56 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, and, or, like, desc, sql, inArray } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `
-    SELECT
-      i.*,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id) as project_count,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id AND status = 'completed') as completed_project_count,
-      u.name as owner_name,
-      u.email as owner_email
-    FROM initiatives i
-    LEFT JOIN users u ON i.owner_id = u.id
-    WHERE 1=1
-  `;
-  const params: unknown[] = [];
-
   const status = searchParams.get('status');
+  const ownerId = searchParams.get('owner_id');
+  const search = searchParams.get('search');
+
+  // Build conditions array
+  const conditions = [];
+
   if (status) {
     const statuses = status.split(',');
-    query += ` AND i.status IN (${statuses.map(() => '?').join(',')})`;
-    params.push(...statuses);
+    conditions.push(inArray(schema.initiatives.status, statuses));
   }
 
-  const ownerId = searchParams.get('owner_id');
   if (ownerId) {
-    query += ` AND i.owner_id = ?`;
-    params.push(ownerId);
+    conditions.push(eq(schema.initiatives.owner_id, ownerId));
   }
 
-  const search = searchParams.get('search');
   if (search) {
-    query += ` AND (i.name LIKE ? OR i.description LIKE ?)`;
     const searchTerm = `%${search}%`;
-    params.push(searchTerm, searchTerm);
+    conditions.push(
+      or(
+        like(schema.initiatives.name, searchTerm),
+        like(schema.initiatives.description, searchTerm)
+      )
+    );
   }
 
-  query += ` ORDER BY i.created_at DESC`;
-
-  const initiatives = db.prepare(query).all(...params) as Array<Record<string, unknown>>;
+  const initiatives = await db
+    .select({
+      id: schema.initiatives.id,
+      name: schema.initiatives.name,
+      description: schema.initiatives.description,
+      color: schema.initiatives.color,
+      status: schema.initiatives.status,
+      owner_id: schema.initiatives.owner_id,
+      created_at: schema.initiatives.created_at,
+      updated_at: schema.initiatives.updated_at,
+      project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id})`,
+      completed_project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id} AND status = 'completed')`,
+      owner_name: schema.users.name,
+      owner_email: schema.users.email,
+    })
+    .from(schema.initiatives)
+    .leftJoin(schema.users, eq(schema.initiatives.owner_id, schema.users.id))
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(schema.initiatives.created_at));
 
   const transformed = initiatives.map(initiative => ({
     ...initiative,
@@ -55,39 +65,40 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
-  db.prepare(`
-    INSERT INTO initiatives (
-      id, name, description, color, status, owner_id, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  await db.insert(schema.initiatives).values({
     id,
-    body.name,
-    body.description || null,
-    body.color || '#6366f1',
-    body.status || 'active',
-    body.owner_id || null,
-    now,
-    now
-  );
+    name: body.name,
+    description: body.description || null,
+    color: body.color || '#6366f1',
+    status: body.status || 'active',
+    owner_id: body.owner_id || null,
+    created_at: now,
+    updated_at: now,
+  });
 
-  const initiative = db.prepare(`
-    SELECT
-      i.*,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id) as project_count,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id AND status = 'completed') as completed_project_count,
-      u.name as owner_name,
-      u.email as owner_email
-    FROM initiatives i
-    LEFT JOIN users u ON i.owner_id = u.id
-    WHERE i.id = ?
-  `).get(id) as Record<string, unknown>;
+  const [initiative] = await db
+    .select({
+      id: schema.initiatives.id,
+      name: schema.initiatives.name,
+      description: schema.initiatives.description,
+      color: schema.initiatives.color,
+      status: schema.initiatives.status,
+      owner_id: schema.initiatives.owner_id,
+      created_at: schema.initiatives.created_at,
+      updated_at: schema.initiatives.updated_at,
+      project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id})`,
+      completed_project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id} AND status = 'completed')`,
+      owner_name: schema.users.name,
+      owner_email: schema.users.email,
+    })
+    .from(schema.initiatives)
+    .leftJoin(schema.users, eq(schema.initiatives.owner_id, schema.users.id))
+    .where(eq(schema.initiatives.id, id));
 
   const transformed = {
     ...initiative,

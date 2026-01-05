@@ -1,27 +1,36 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface DashboardRow {
-  id: string;
-  name: string;
-  description: string | null;
-  owner_id: string | null;
-  team_id: string | null;
-  is_shared: number;
-  layout: string;
-  created_at: string;
-  updated_at: string;
-  widget_count?: number;
-  owner_name?: string;
-  owner_email?: string;
-  team_name?: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq, and, sql, count } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `
+  const teamId = searchParams.get('teamId');
+  const ownerId = searchParams.get('ownerId');
+  const isShared = searchParams.get('isShared');
+
+  // Build conditions array
+  const conditions = [];
+
+  if (teamId) {
+    conditions.push(eq(schema.dashboards.team_id, teamId));
+  }
+
+  if (ownerId) {
+    conditions.push(eq(schema.dashboards.owner_id, ownerId));
+  }
+
+  if (isShared === 'true') {
+    conditions.push(eq(schema.dashboards.is_shared, true));
+  } else if (isShared === 'false') {
+    conditions.push(eq(schema.dashboards.is_shared, false));
+  }
+
+  // Using raw SQL for the complex query with widget count subquery
+  const whereClause = conditions.length > 0 ? sql`WHERE ${and(...conditions)}` : sql``;
+
+  const dashboards = await db.execute(sql`
     SELECT
       d.*,
       (SELECT COUNT(*) FROM dashboard_widgets WHERE dashboard_id = d.id) as widget_count,
@@ -31,44 +40,35 @@ export async function GET(request: NextRequest) {
     FROM dashboards d
     LEFT JOIN users u ON d.owner_id = u.id
     LEFT JOIN teams t ON d.team_id = t.id
-    WHERE 1=1
-  `;
-  const params: unknown[] = [];
+    ${whereClause}
+    ORDER BY d.updated_at DESC
+  `);
 
-  const teamId = searchParams.get('teamId');
-  if (teamId) {
-    query += ` AND d.team_id = ?`;
-    params.push(teamId);
-  }
-
-  const ownerId = searchParams.get('ownerId');
-  if (ownerId) {
-    query += ` AND d.owner_id = ?`;
-    params.push(ownerId);
-  }
-
-  const isShared = searchParams.get('isShared');
-  if (isShared === 'true') {
-    query += ` AND d.is_shared = 1`;
-  } else if (isShared === 'false') {
-    query += ` AND d.is_shared = 0`;
-  }
-
-  query += ` ORDER BY d.updated_at DESC`;
-
-  const dashboards = db.prepare(query).all(...params) as DashboardRow[];
-
-  const transformed = dashboards.map(dashboard => ({
+  const transformed = (dashboards as unknown as Array<{
+    id: string;
+    name: string;
+    description: string | null;
+    owner_id: string | null;
+    team_id: string | null;
+    is_shared: boolean;
+    layout: string;
+    created_at: string;
+    updated_at: string;
+    widget_count: string;
+    owner_name: string | null;
+    owner_email: string | null;
+    team_name: string | null;
+  }>).map(dashboard => ({
     id: dashboard.id,
     name: dashboard.name,
     description: dashboard.description,
     ownerId: dashboard.owner_id,
     teamId: dashboard.team_id,
-    isShared: dashboard.is_shared === 1,
+    isShared: dashboard.is_shared,
     layout: dashboard.layout,
     createdAt: dashboard.created_at,
     updatedAt: dashboard.updated_at,
-    widgetCount: dashboard.widget_count,
+    widgetCount: Number(dashboard.widget_count),
     owner: dashboard.owner_id ? {
       id: dashboard.owner_id,
       name: dashboard.owner_name,
@@ -84,30 +84,25 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
-  db.prepare(`
-    INSERT INTO dashboards (
-      id, name, description, owner_id, team_id, is_shared, layout, created_at, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  const [inserted] = await db.insert(schema.dashboards).values({
     id,
-    body.name,
-    body.description || null,
-    body.ownerId || null,
-    body.teamId || null,
-    body.isShared ? 1 : 0,
-    body.layout || '[]',
-    now,
-    now
-  );
+    name: body.name,
+    description: body.description || null,
+    owner_id: body.ownerId || null,
+    team_id: body.teamId || null,
+    is_shared: body.isShared || false,
+    layout: body.layout || '[]',
+    created_at: now,
+    updated_at: now,
+  }).returning();
 
-  const dashboard = db.prepare(`
+  // Fetch the dashboard with related data
+  const result = await db.execute(sql`
     SELECT
       d.*,
       (SELECT COUNT(*) FROM dashboard_widgets WHERE dashboard_id = d.id) as widget_count,
@@ -117,8 +112,24 @@ export async function POST(request: NextRequest) {
     FROM dashboards d
     LEFT JOIN users u ON d.owner_id = u.id
     LEFT JOIN teams t ON d.team_id = t.id
-    WHERE d.id = ?
-  `).get(id) as DashboardRow;
+    WHERE d.id = ${id}
+  `);
+
+  const dashboard = (result as unknown as Array<{
+    id: string;
+    name: string;
+    description: string | null;
+    owner_id: string | null;
+    team_id: string | null;
+    is_shared: boolean;
+    layout: string;
+    created_at: string;
+    updated_at: string;
+    widget_count: string;
+    owner_name: string | null;
+    owner_email: string | null;
+    team_name: string | null;
+  }>)[0];
 
   return NextResponse.json({
     id: dashboard.id,
@@ -126,11 +137,11 @@ export async function POST(request: NextRequest) {
     description: dashboard.description,
     ownerId: dashboard.owner_id,
     teamId: dashboard.team_id,
-    isShared: dashboard.is_shared === 1,
+    isShared: dashboard.is_shared,
     layout: dashboard.layout,
     createdAt: dashboard.created_at,
     updatedAt: dashboard.updated_at,
-    widgetCount: dashboard.widget_count,
+    widgetCount: Number(dashboard.widget_count),
     owner: dashboard.owner_id ? {
       id: dashboard.owner_id,
       name: dashboard.owner_name,

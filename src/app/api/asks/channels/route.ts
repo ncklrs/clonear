@@ -1,52 +1,51 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, and, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(request: NextRequest) {
-  const db = getDb();
   const searchParams = request.nextUrl.searchParams;
 
-  let query = `SELECT * FROM ask_channels WHERE 1=1`;
-  const params: unknown[] = [];
-
   const teamId = searchParams.get('team_id');
-  if (teamId) {
-    query += ` AND team_id = ?`;
-    params.push(teamId);
-  }
-
   const type = searchParams.get('type');
-  if (type) {
-    query += ` AND type = ?`;
-    params.push(type);
+
+  // Build conditions array
+  const conditions = [];
+
+  if (teamId) {
+    conditions.push(eq(schema.askChannels.team_id, teamId));
   }
 
-  query += ` ORDER BY created_at DESC`;
+  if (type) {
+    conditions.push(eq(schema.askChannels.type, type));
+  }
 
-  const channels = db.prepare(query).all(...params);
+  const channels = await db
+    .select()
+    .from(schema.askChannels)
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(desc(schema.askChannels.created_at));
+
   return NextResponse.json(channels);
 }
 
 export async function POST(request: NextRequest) {
-  const db = getDb();
   const body = await request.json();
 
   const id = generateId();
-  const now = new Date().toISOString();
 
-  db.prepare(`
-    INSERT INTO ask_channels (id, team_id, name, type, channel_id, auto_create, template, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    body.team_id || 'team-1',
-    body.name,
-    body.type,
-    body.channel_id || null,
-    body.auto_create ? 1 : 0,
-    body.template || null,
-    now
-  );
+  const [created] = await db
+    .insert(schema.askChannels)
+    .values({
+      id,
+      team_id: body.team_id || 'team-1',
+      name: body.name,
+      type: body.type,
+      channel_id: body.channel_id || null,
+      auto_create: !!body.auto_create,
+      template: body.template || null,
+    })
+    .returning();
 
-  const created = db.prepare('SELECT * FROM ask_channels WHERE id = ?').get(id);
   return NextResponse.json(created);
 }

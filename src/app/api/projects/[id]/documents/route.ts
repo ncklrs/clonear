@@ -1,41 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface DocumentRow {
-  id: string;
-  project_id: string;
-  title: string;
-  content: string;
-  created_by: string | null;
-  created_at: string;
-  updated_at: string;
-  creator_name?: string;
-  creator_email?: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq, desc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id: projectId } = await params;
-  const db = getDb();
 
   // Check if project exists
-  const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  const project = await db.query.projects.findFirst({
+    where: eq(schema.projects.id, projectId),
+    columns: { id: true },
+  });
+
   if (!project) {
     return NextResponse.json({ error: 'Project not found' }, { status: 404 });
   }
 
-  const documents = db.prepare(`
-    SELECT
-      pd.*,
-      u.name as creator_name,
-      u.email as creator_email
-    FROM project_documents pd
-    LEFT JOIN users u ON pd.created_by = u.id
-    WHERE pd.project_id = ?
-    ORDER BY pd.updated_at DESC
-  `).all(projectId) as DocumentRow[];
+  const documents = await db
+    .select({
+      id: schema.projectDocuments.id,
+      project_id: schema.projectDocuments.project_id,
+      title: schema.projectDocuments.title,
+      content: schema.projectDocuments.content,
+      created_by: schema.projectDocuments.created_by,
+      created_at: schema.projectDocuments.created_at,
+      updated_at: schema.projectDocuments.updated_at,
+      creator_name: schema.users.name,
+      creator_email: schema.users.email,
+    })
+    .from(schema.projectDocuments)
+    .leftJoin(schema.users, eq(schema.projectDocuments.created_by, schema.users.id))
+    .where(eq(schema.projectDocuments.project_id, projectId))
+    .orderBy(desc(schema.projectDocuments.updated_at));
 
   const transformed = documents.map(doc => ({
     id: doc.id,
@@ -61,34 +60,48 @@ export async function POST(
 ) {
   const { id: projectId } = await params;
   const body = await request.json();
-  const db = getDb();
 
   // Check if project exists
-  const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  const project = await db.query.projects.findFirst({
+    where: eq(schema.projects.id, projectId),
+    columns: { id: true },
+  });
+
   if (!project) {
     return NextResponse.json({ error: 'Project not found' }, { status: 404 });
   }
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
   const title = body.title || 'Untitled';
   const content = body.content || '';
   const createdBy = body.createdBy || null;
 
-  db.prepare(`
-    INSERT INTO project_documents (id, project_id, title, content, created_by, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, projectId, title, content, createdBy, now, now);
+  await db.insert(schema.projectDocuments).values({
+    id,
+    project_id: projectId,
+    title,
+    content,
+    created_by: createdBy,
+    created_at: now,
+    updated_at: now,
+  });
 
-  const document = db.prepare(`
-    SELECT
-      pd.*,
-      u.name as creator_name,
-      u.email as creator_email
-    FROM project_documents pd
-    LEFT JOIN users u ON pd.created_by = u.id
-    WHERE pd.id = ?
-  `).get(id) as DocumentRow;
+  const [document] = await db
+    .select({
+      id: schema.projectDocuments.id,
+      project_id: schema.projectDocuments.project_id,
+      title: schema.projectDocuments.title,
+      content: schema.projectDocuments.content,
+      created_by: schema.projectDocuments.created_by,
+      created_at: schema.projectDocuments.created_at,
+      updated_at: schema.projectDocuments.updated_at,
+      creator_name: schema.users.name,
+      creator_email: schema.users.email,
+    })
+    .from(schema.projectDocuments)
+    .leftJoin(schema.users, eq(schema.projectDocuments.created_by, schema.users.id))
+    .where(eq(schema.projectDocuments.id, id));
 
   return NextResponse.json({
     id: document.id,

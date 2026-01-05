@@ -13,7 +13,8 @@
   <a href="#tech-stack">Tech Stack</a> •
   <a href="#getting-started">Getting Started</a> •
   <a href="#environment-variables">Environment</a> •
-  <a href="#development">Development</a>
+  <a href="#development">Development</a> •
+  <a href="docs/">Documentation</a>
 </p>
 
 ---
@@ -69,7 +70,8 @@
 | **Framework** | [Next.js 16](https://nextjs.org/) with App Router |
 | **Language** | [TypeScript](https://www.typescriptlang.org/) |
 | **Styling** | [Tailwind CSS](https://tailwindcss.com/) |
-| **Database** | [SQLite](https://www.sqlite.org/) via [better-sqlite3](https://github.com/WiseLibs/better-sqlite3) |
+| **Database** | [PostgreSQL](https://www.postgresql.org/) |
+| **ORM** | [Drizzle ORM](https://orm.drizzle.team/) |
 | **Authentication** | [NextAuth.js](https://next-auth.js.org/) with GitHub OAuth |
 | **State Management** | [Zustand](https://zustand-demo.pmnd.rs/) |
 | **Charts** | [Recharts](https://recharts.org/) |
@@ -84,6 +86,7 @@
 
 - [Bun](https://bun.sh/) >= 1.0 (or Node.js >= 18)
 - [Git](https://git-scm.com/)
+- [PostgreSQL](https://www.postgresql.org/) >= 14
 - GitHub OAuth App (for authentication)
 
 ### Installation
@@ -105,25 +108,22 @@
    ```
    Edit `.env.local` with your configuration (see [Environment Variables](#environment-variables))
 
-4. **Run the development server**
+4. **Set up the database**
+   ```bash
+   # Push schema to database
+   bun run db:push
+
+   # Seed with sample data (optional)
+   bun run db:seed
+   ```
+
+5. **Run the development server**
    ```bash
    bun dev
    ```
 
-5. **Open your browser**
+6. **Open your browser**
    Navigate to [http://localhost:3000](http://localhost:3000)
-
-### Quick Start (No Auth)
-
-For quick local development without GitHub OAuth:
-
-```bash
-# Install and run
-bun install
-bun dev
-```
-
-The app will work with a demo user and local SQLite database.
 
 ---
 
@@ -132,6 +132,9 @@ The app will work with a demo user and local SQLite database.
 Create a `.env.local` file in the root directory:
 
 ```env
+# Database (required)
+DATABASE_URL=postgresql://user:password@localhost:5432/clonear
+
 # Authentication (required for GitHub OAuth)
 NEXTAUTH_URL=http://localhost:3000
 NEXTAUTH_SECRET=your-secret-key-here-generate-with-openssl
@@ -144,9 +147,6 @@ GITHUB_SECRET=your-github-oauth-app-secret
 GITHUB_APP_ID=your-github-app-id
 GITHUB_PRIVATE_KEY=your-github-app-private-key
 GITHUB_WEBHOOK_SECRET=your-webhook-secret
-
-# Database (optional - defaults to ~/.linear-clone/data.db)
-DATABASE_PATH=./data.db
 ```
 
 ### Generating Secrets
@@ -154,6 +154,20 @@ DATABASE_PATH=./data.db
 ```bash
 # Generate NEXTAUTH_SECRET
 openssl rand -base64 32
+```
+
+### Setting up PostgreSQL
+
+```bash
+# macOS with Homebrew
+brew install postgresql@16
+brew services start postgresql@16
+
+# Create database
+createdb clonear
+
+# Or use Docker
+docker run --name clonear-db -e POSTGRES_DB=clonear -e POSTGRES_PASSWORD=password -p 5432:5432 -d postgres:16
 ```
 
 ### Setting up GitHub OAuth
@@ -176,9 +190,6 @@ openssl rand -base64 32
 # Development server with hot reload
 bun dev
 
-# Type checking
-bun run type:check
-
 # Production build
 bun run build
 
@@ -188,8 +199,12 @@ bun start
 # Lint code
 bun run lint
 
-# Reset database (delete and recreate)
-rm -f ~/.linear-clone/data.db && bun dev
+# Database commands
+bun run db:generate    # Generate migrations from schema changes
+bun run db:migrate     # Run migrations
+bun run db:push        # Push schema directly (dev)
+bun run db:studio      # Open Drizzle Studio GUI
+bun run db:seed        # Seed database with sample data
 ```
 
 ### Project Structure
@@ -221,39 +236,58 @@ clonear/
 │   ├── hooks/                  # Custom React hooks
 │   ├── lib/                    # Utilities
 │   │   ├── db/                 # Database setup & queries
+│   │   │   ├── index.ts        # Drizzle client
+│   │   │   ├── schema.ts       # Database schema
+│   │   │   └── seed.ts         # Seed script
 │   │   └── utils.ts            # Helper functions
 │   ├── store/                  # Zustand state management
 │   └── types/                  # TypeScript definitions
+├── drizzle/                    # Database migrations
+├── docs/                       # Documentation
 ├── public/                     # Static assets
+├── drizzle.config.ts           # Drizzle Kit configuration
 ├── .env.example                # Environment template
 └── package.json
 ```
 
-### Database
+### Database Schema
 
-Clonear uses SQLite for simplicity and zero-config setup. The database is automatically created on first run.
+Clonear uses PostgreSQL with Drizzle ORM for type-safe database access.
 
-**Tables:**
+**Core Tables:**
 - `users` - User accounts
 - `teams` - Team workspaces
-- `team_members` - Team membership
+- `team_members` - Team membership with roles
 - `issues` - Issue tracking
-- `issue_relations` - Issue links
-- `issue_status_history` - Status change tracking
-- `comments` - Issue comments
+- `issue_relations` - Issue links (blocks, duplicates, etc.)
+- `issue_labels` - Many-to-many issue-label links
+- `issue_status_history` - Status change audit trail
+- `comments` - Threaded issue comments
+- `activities` - Activity feed entries
+
+**Project Planning:**
+- `initiatives` - Strategic initiatives
 - `projects` - Project management
 - `project_documents` - Rich text documents
+- `project_dependencies` - Project relationships
 - `milestones` - Project milestones
 - `cycles` - Sprint cycles
-- `initiatives` - Strategic initiatives
-- `labels` - Issue labels
-- `asks` - External requests
-- `ask_channels` - Request intake channels
+- `issue_counters` - Auto-incrementing issue IDs
+
+**Analytics:**
 - `dashboards` - Custom dashboards
-- `dashboard_widgets` - Dashboard widgets
-- `github_repos` - Connected repositories
+- `dashboard_widgets` - Dashboard widget configurations
+
+**Integrations:**
+- `asks` - External request intake
+- `ask_channels` - Request sources
+- `ask_comments` - Request comments
+- `github_repos` - Connected GitHub repositories
 - `github_pull_requests` - Linked PRs
 - `github_commits` - Linked commits
+- `github_automations` - Auto-progression rules
+
+See [docs/DATABASE.md](docs/DATABASE.md) for the complete schema reference.
 
 ### API Routes
 
@@ -272,6 +306,8 @@ Clonear uses SQLite for simplicity and zero-config setup. The database is automa
 | `/api/dashboards` | GET, POST | Custom dashboards |
 | `/api/asks` | GET, POST | External requests |
 | `/api/github/repos` | GET, POST | GitHub repositories |
+
+See [docs/API.md](docs/API.md) for the complete API reference.
 
 ---
 

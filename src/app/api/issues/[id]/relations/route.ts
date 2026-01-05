@@ -1,52 +1,59 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, and, or } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 import { IssueRelationType } from '@/types';
-
-interface IssueRelationRow {
-  id: string;
-  issue_id: string;
-  related_issue_id: string;
-  type: string;
-  created_at: string;
-}
-
-interface IssueRow {
-  id: string;
-  identifier: string;
-  title: string;
-  status: string;
-  priority: string;
-}
 
 // GET: Return all relations for an issue (both directions)
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
 
   // Check if issue exists
-  const issue = db.prepare('SELECT id FROM issues WHERE id = ?').get(id);
+  const issue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, id),
+    columns: { id: true },
+  });
+
   if (!issue) {
     return NextResponse.json({ error: 'Issue not found' }, { status: 404 });
   }
 
   // Get relations where this issue is the source
-  const outgoingRelations = db.prepare(`
-    SELECT ir.*, i.identifier, i.title, i.status, i.priority
-    FROM issue_relations ir
-    JOIN issues i ON i.id = ir.related_issue_id
-    WHERE ir.issue_id = ?
-  `).all(id) as (IssueRelationRow & IssueRow)[];
+  const outgoingRelations = await db
+    .select({
+      id: schema.issueRelationsTable.id,
+      issue_id: schema.issueRelationsTable.issue_id,
+      related_issue_id: schema.issueRelationsTable.related_issue_id,
+      type: schema.issueRelationsTable.type,
+      created_at: schema.issueRelationsTable.created_at,
+      identifier: schema.issues.identifier,
+      title: schema.issues.title,
+      status: schema.issues.status,
+      priority: schema.issues.priority,
+    })
+    .from(schema.issueRelationsTable)
+    .innerJoin(schema.issues, eq(schema.issues.id, schema.issueRelationsTable.related_issue_id))
+    .where(eq(schema.issueRelationsTable.issue_id, id));
 
   // Get relations where this issue is the target
-  const incomingRelations = db.prepare(`
-    SELECT ir.*, i.identifier, i.title, i.status, i.priority
-    FROM issue_relations ir
-    JOIN issues i ON i.id = ir.issue_id
-    WHERE ir.related_issue_id = ?
-  `).all(id) as (IssueRelationRow & IssueRow)[];
+  const incomingRelations = await db
+    .select({
+      id: schema.issueRelationsTable.id,
+      issue_id: schema.issueRelationsTable.issue_id,
+      related_issue_id: schema.issueRelationsTable.related_issue_id,
+      type: schema.issueRelationsTable.type,
+      created_at: schema.issueRelationsTable.created_at,
+      identifier: schema.issues.identifier,
+      title: schema.issues.title,
+      status: schema.issues.status,
+      priority: schema.issues.priority,
+    })
+    .from(schema.issueRelationsTable)
+    .innerJoin(schema.issues, eq(schema.issues.id, schema.issueRelationsTable.issue_id))
+    .where(eq(schema.issueRelationsTable.related_issue_id, id));
 
   // Transform outgoing relations
   const outgoing = outgoingRelations.map(rel => ({
@@ -101,7 +108,6 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
   const body = await request.json();
 
@@ -125,13 +131,21 @@ export async function POST(
   }
 
   // Check if source issue exists
-  const sourceIssue = db.prepare('SELECT id FROM issues WHERE id = ?').get(id);
+  const sourceIssue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, id),
+    columns: { id: true },
+  });
+
   if (!sourceIssue) {
     return NextResponse.json({ error: 'Source issue not found' }, { status: 404 });
   }
 
   // Check if related issue exists
-  const relatedIssue = db.prepare('SELECT id, identifier, title, status, priority FROM issues WHERE id = ?').get(relatedIssueId) as IssueRow | undefined;
+  const relatedIssue = await db.query.issues.findFirst({
+    where: eq(schema.issues.id, relatedIssueId),
+    columns: { id: true, identifier: true, title: true, status: true, priority: true },
+  });
+
   if (!relatedIssue) {
     return NextResponse.json({ error: 'Related issue not found' }, { status: 404 });
   }
@@ -157,9 +171,14 @@ export async function POST(
   }
 
   // Check for existing relation
-  const existingRelation = db.prepare(
-    'SELECT id FROM issue_relations WHERE issue_id = ? AND related_issue_id = ? AND type = ?'
-  ).get(actualIssueId, actualRelatedId, actualType);
+  const existingRelation = await db.query.issueRelationsTable.findFirst({
+    where: and(
+      eq(schema.issueRelationsTable.issue_id, actualIssueId),
+      eq(schema.issueRelationsTable.related_issue_id, actualRelatedId),
+      eq(schema.issueRelationsTable.type, actualType)
+    ),
+    columns: { id: true },
+  });
 
   if (existingRelation) {
     return NextResponse.json(
@@ -170,11 +189,15 @@ export async function POST(
 
   // Create the relation
   const relationId = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
-  db.prepare(
-    'INSERT INTO issue_relations (id, issue_id, related_issue_id, type, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(relationId, actualIssueId, actualRelatedId, actualType, now);
+  await db.insert(schema.issueRelationsTable).values({
+    id: relationId,
+    issue_id: actualIssueId,
+    related_issue_id: actualRelatedId,
+    type: actualType,
+    created_at: now,
+  });
 
   const relation = {
     id: relationId,
@@ -199,7 +222,6 @@ export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
   const { searchParams } = new URL(request.url);
   const relationId = searchParams.get('relationId');
@@ -212,9 +234,16 @@ export async function DELETE(
   }
 
   // Check if relation exists and belongs to this issue (either direction)
-  const relation = db.prepare(
-    'SELECT id FROM issue_relations WHERE id = ? AND (issue_id = ? OR related_issue_id = ?)'
-  ).get(relationId, id, id);
+  const relation = await db.query.issueRelationsTable.findFirst({
+    where: and(
+      eq(schema.issueRelationsTable.id, relationId),
+      or(
+        eq(schema.issueRelationsTable.issue_id, id),
+        eq(schema.issueRelationsTable.related_issue_id, id)
+      )
+    ),
+    columns: { id: true },
+  });
 
   if (!relation) {
     return NextResponse.json(
@@ -223,7 +252,9 @@ export async function DELETE(
     );
   }
 
-  db.prepare('DELETE FROM issue_relations WHERE id = ?').run(relationId);
+  await db
+    .delete(schema.issueRelationsTable)
+    .where(eq(schema.issueRelationsTable.id, relationId));
 
   return NextResponse.json({ success: true });
 }

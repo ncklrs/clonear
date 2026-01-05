@@ -1,44 +1,66 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq, desc, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const initiative = db.prepare(`
-    SELECT
-      i.*,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id) as project_count,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id AND status = 'completed') as completed_project_count,
-      u.name as owner_name,
-      u.email as owner_email
-    FROM initiatives i
-    LEFT JOIN users u ON i.owner_id = u.id
-    WHERE i.id = ?
-  `).get(id) as Record<string, unknown> | undefined;
+  const [initiative] = await db
+    .select({
+      id: schema.initiatives.id,
+      name: schema.initiatives.name,
+      description: schema.initiatives.description,
+      color: schema.initiatives.color,
+      status: schema.initiatives.status,
+      owner_id: schema.initiatives.owner_id,
+      created_at: schema.initiatives.created_at,
+      updated_at: schema.initiatives.updated_at,
+      project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id})`,
+      completed_project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id} AND status = 'completed')`,
+      owner_name: schema.users.name,
+      owner_email: schema.users.email,
+    })
+    .from(schema.initiatives)
+    .leftJoin(schema.users, eq(schema.initiatives.owner_id, schema.users.id))
+    .where(eq(schema.initiatives.id, id));
 
   if (!initiative) {
     return NextResponse.json({ error: 'Initiative not found' }, { status: 404 });
   }
 
   // Get all projects belonging to this initiative
-  const projects = db.prepare(`
-    SELECT
-      p.*,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id) as milestone_count,
-      (SELECT COUNT(*) FROM milestones WHERE project_id = p.id AND completed_at IS NOT NULL) as completed_milestone_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id) as issue_count,
-      (SELECT COUNT(*) FROM issues WHERE project_id = p.id AND status = 'done') as completed_issue_count,
-      u.name as lead_name,
-      u.email as lead_email
-    FROM projects p
-    LEFT JOIN users u ON p.lead_id = u.id
-    WHERE p.initiative_id = ?
-    ORDER BY p.created_at DESC
-  `).all(id) as Array<Record<string, unknown>>;
+  const projects = await db
+    .select({
+      id: schema.projects.id,
+      name: schema.projects.name,
+      description: schema.projects.description,
+      icon: schema.projects.icon,
+      color: schema.projects.color,
+      status: schema.projects.status,
+      start_date: schema.projects.start_date,
+      target_date: schema.projects.target_date,
+      health: schema.projects.health,
+      progress: schema.projects.progress,
+      lead_id: schema.projects.lead_id,
+      team_id: schema.projects.team_id,
+      initiative_id: schema.projects.initiative_id,
+      created_at: schema.projects.created_at,
+      updated_at: schema.projects.updated_at,
+      milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id})`,
+      completed_milestone_count: sql<number>`(SELECT COUNT(*) FROM milestones WHERE project_id = ${schema.projects.id} AND completed_at IS NOT NULL)`,
+      issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id})`,
+      completed_issue_count: sql<number>`(SELECT COUNT(*) FROM issues WHERE project_id = ${schema.projects.id} AND status = 'done')`,
+      lead_name: schema.users.name,
+      lead_email: schema.users.email,
+    })
+    .from(schema.projects)
+    .leftJoin(schema.users, eq(schema.projects.lead_id, schema.users.id))
+    .where(eq(schema.projects.initiative_id, id))
+    .orderBy(desc(schema.projects.created_at));
 
   const transformedProjects = projects.map(project => ({
     ...project,
@@ -68,56 +90,46 @@ export async function PATCH(
 ) {
   const { id } = await params;
   const body = await request.json();
-  const db = getDb();
 
-  const current = db.prepare('SELECT * FROM initiatives WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const current = await db.query.initiatives.findFirst({
+    where: eq(schema.initiatives.id, id),
+  });
+
   if (!current) {
     return NextResponse.json({ error: 'Initiative not found' }, { status: 404 });
   }
 
-  const updates: string[] = [];
-  const updateParams: unknown[] = [];
+  const updateData: Partial<typeof schema.initiatives.$inferInsert> = {};
 
-  if (body.name !== undefined) {
-    updates.push('name = ?');
-    updateParams.push(body.name);
-  }
-  if (body.description !== undefined) {
-    updates.push('description = ?');
-    updateParams.push(body.description);
-  }
-  if (body.color !== undefined) {
-    updates.push('color = ?');
-    updateParams.push(body.color);
-  }
-  if (body.status !== undefined) {
-    updates.push('status = ?');
-    updateParams.push(body.status);
-  }
-  if ('owner_id' in body) {
-    updates.push('owner_id = ?');
-    updateParams.push(body.owner_id || null);
+  if (body.name !== undefined) updateData.name = body.name;
+  if (body.description !== undefined) updateData.description = body.description;
+  if (body.color !== undefined) updateData.color = body.color;
+  if (body.status !== undefined) updateData.status = body.status;
+  if ('owner_id' in body) updateData.owner_id = body.owner_id || null;
+
+  if (Object.keys(updateData).length > 0) {
+    updateData.updated_at = new Date();
+    await db.update(schema.initiatives).set(updateData).where(eq(schema.initiatives.id, id));
   }
 
-  if (updates.length > 0) {
-    updates.push('updated_at = ?');
-    updateParams.push(new Date().toISOString());
-    updateParams.push(id);
-
-    db.prepare(`UPDATE initiatives SET ${updates.join(', ')} WHERE id = ?`).run(...updateParams);
-  }
-
-  const initiative = db.prepare(`
-    SELECT
-      i.*,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id) as project_count,
-      (SELECT COUNT(*) FROM projects WHERE initiative_id = i.id AND status = 'completed') as completed_project_count,
-      u.name as owner_name,
-      u.email as owner_email
-    FROM initiatives i
-    LEFT JOIN users u ON i.owner_id = u.id
-    WHERE i.id = ?
-  `).get(id) as Record<string, unknown>;
+  const [initiative] = await db
+    .select({
+      id: schema.initiatives.id,
+      name: schema.initiatives.name,
+      description: schema.initiatives.description,
+      color: schema.initiatives.color,
+      status: schema.initiatives.status,
+      owner_id: schema.initiatives.owner_id,
+      created_at: schema.initiatives.created_at,
+      updated_at: schema.initiatives.updated_at,
+      project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id})`,
+      completed_project_count: sql<number>`(SELECT COUNT(*) FROM projects WHERE initiative_id = ${schema.initiatives.id} AND status = 'completed')`,
+      owner_name: schema.users.name,
+      owner_email: schema.users.email,
+    })
+    .from(schema.initiatives)
+    .leftJoin(schema.users, eq(schema.initiatives.owner_id, schema.users.id))
+    .where(eq(schema.initiatives.id, id));
 
   const transformed = {
     ...initiative,
@@ -136,17 +148,20 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const initiative = db.prepare('SELECT id FROM initiatives WHERE id = ?').get(id);
+  const initiative = await db.query.initiatives.findFirst({
+    where: eq(schema.initiatives.id, id),
+    columns: { id: true },
+  });
+
   if (!initiative) {
     return NextResponse.json({ error: 'Initiative not found' }, { status: 404 });
   }
 
   // Remove initiative assignment from projects before deleting
-  db.prepare('UPDATE projects SET initiative_id = NULL WHERE initiative_id = ?').run(id);
+  await db.update(schema.projects).set({ initiative_id: null }).where(eq(schema.projects.initiative_id, id));
 
-  db.prepare('DELETE FROM initiatives WHERE id = ?').run(id);
+  await db.delete(schema.initiatives).where(eq(schema.initiatives.id, id));
 
   return NextResponse.json({ success: true });
 }

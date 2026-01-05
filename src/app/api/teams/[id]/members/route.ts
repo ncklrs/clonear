@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq, and, asc, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface TeamMember {
   id: string;
@@ -7,7 +9,7 @@ interface TeamMember {
   email: string;
   avatar: string | null;
   role: string;
-  created_at: string;
+  created_at: Date | null;
 }
 
 export async function GET(
@@ -15,9 +17,12 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(id);
+  const team = await db.query.teams.findFirst({
+    where: eq(schema.teams.id, id),
+    columns: { id: true },
+  });
+
   if (!team) {
     return NextResponse.json(
       { error: 'Team not found' },
@@ -25,25 +30,26 @@ export async function GET(
     );
   }
 
-  const members = db.prepare(`
-    SELECT
-      u.id,
-      u.name,
-      u.email,
-      u.avatar,
-      tm.role,
-      tm.created_at
-    FROM team_members tm
-    JOIN users u ON tm.user_id = u.id
-    WHERE tm.team_id = ?
-    ORDER BY
-      CASE tm.role
+  const members = await db
+    .select({
+      id: schema.users.id,
+      name: schema.users.name,
+      email: schema.users.email,
+      avatar: schema.users.avatar,
+      role: schema.teamMembers.role,
+      created_at: schema.teamMembers.created_at,
+    })
+    .from(schema.teamMembers)
+    .innerJoin(schema.users, eq(schema.teamMembers.user_id, schema.users.id))
+    .where(eq(schema.teamMembers.team_id, id))
+    .orderBy(
+      sql`CASE ${schema.teamMembers.role}
         WHEN 'owner' THEN 1
         WHEN 'admin' THEN 2
         ELSE 3
-      END,
-      tm.created_at ASC
-  `).all(id) as TeamMember[];
+      END`,
+      asc(schema.teamMembers.created_at)
+    );
 
   return NextResponse.json(members);
 }
@@ -71,10 +77,12 @@ export async function POST(
       );
     }
 
-    const db = getDb();
-
     // Check if team exists
-    const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+    const team = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, teamId),
+      columns: { id: true },
+    });
+
     if (!team) {
       return NextResponse.json(
         { error: 'Team not found' },
@@ -83,7 +91,11 @@ export async function POST(
     }
 
     // Check if user exists
-    const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+    const user = await db.query.users.findFirst({
+      where: eq(schema.users.id, userId),
+      columns: { id: true },
+    });
+
     if (!user) {
       return NextResponse.json(
         { error: 'User not found' },
@@ -92,9 +104,12 @@ export async function POST(
     }
 
     // Check if user is already a member
-    const existingMember = db.prepare(
-      'SELECT * FROM team_members WHERE team_id = ? AND user_id = ?'
-    ).get(teamId, userId);
+    const existingMember = await db.query.teamMembers.findFirst({
+      where: and(
+        eq(schema.teamMembers.team_id, teamId),
+        eq(schema.teamMembers.user_id, userId)
+      ),
+    });
 
     if (existingMember) {
       return NextResponse.json(
@@ -103,23 +118,29 @@ export async function POST(
       );
     }
 
-    db.prepare(`
-      INSERT INTO team_members (team_id, user_id, role)
-      VALUES (?, ?, ?)
-    `).run(teamId, userId, role);
+    await db.insert(schema.teamMembers).values({
+      team_id: teamId,
+      user_id: userId,
+      role,
+    });
 
-    const member = db.prepare(`
-      SELECT
-        u.id,
-        u.name,
-        u.email,
-        u.avatar,
-        tm.role,
-        tm.created_at
-      FROM team_members tm
-      JOIN users u ON tm.user_id = u.id
-      WHERE tm.team_id = ? AND tm.user_id = ?
-    `).get(teamId, userId) as TeamMember;
+    const [member] = await db
+      .select({
+        id: schema.users.id,
+        name: schema.users.name,
+        email: schema.users.email,
+        avatar: schema.users.avatar,
+        role: schema.teamMembers.role,
+        created_at: schema.teamMembers.created_at,
+      })
+      .from(schema.teamMembers)
+      .innerJoin(schema.users, eq(schema.teamMembers.user_id, schema.users.id))
+      .where(
+        and(
+          eq(schema.teamMembers.team_id, teamId),
+          eq(schema.teamMembers.user_id, userId)
+        )
+      );
 
     return NextResponse.json(member, { status: 201 });
   } catch (error) {
@@ -147,10 +168,12 @@ export async function DELETE(
       );
     }
 
-    const db = getDb();
-
     // Check if team exists
-    const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+    const team = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, teamId),
+      columns: { id: true },
+    });
+
     if (!team) {
       return NextResponse.json(
         { error: 'Team not found' },
@@ -159,9 +182,12 @@ export async function DELETE(
     }
 
     // Check if membership exists
-    const membership = db.prepare(
-      'SELECT * FROM team_members WHERE team_id = ? AND user_id = ?'
-    ).get(teamId, userId);
+    const membership = await db.query.teamMembers.findFirst({
+      where: and(
+        eq(schema.teamMembers.team_id, teamId),
+        eq(schema.teamMembers.user_id, userId)
+      ),
+    });
 
     if (!membership) {
       return NextResponse.json(
@@ -170,7 +196,14 @@ export async function DELETE(
       );
     }
 
-    db.prepare('DELETE FROM team_members WHERE team_id = ? AND user_id = ?').run(teamId, userId);
+    await db
+      .delete(schema.teamMembers)
+      .where(
+        and(
+          eq(schema.teamMembers.team_id, teamId),
+          eq(schema.teamMembers.user_id, userId)
+        )
+      );
 
     return NextResponse.json({ success: true });
   } catch (error) {
@@ -205,10 +238,12 @@ export async function PATCH(
       );
     }
 
-    const db = getDb();
-
     // Check if team exists
-    const team = db.prepare('SELECT id FROM teams WHERE id = ?').get(teamId);
+    const team = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, teamId),
+      columns: { id: true },
+    });
+
     if (!team) {
       return NextResponse.json(
         { error: 'Team not found' },
@@ -217,9 +252,12 @@ export async function PATCH(
     }
 
     // Check if membership exists
-    const membership = db.prepare(
-      'SELECT * FROM team_members WHERE team_id = ? AND user_id = ?'
-    ).get(teamId, userId);
+    const membership = await db.query.teamMembers.findFirst({
+      where: and(
+        eq(schema.teamMembers.team_id, teamId),
+        eq(schema.teamMembers.user_id, userId)
+      ),
+    });
 
     if (!membership) {
       return NextResponse.json(
@@ -228,20 +266,33 @@ export async function PATCH(
       );
     }
 
-    db.prepare('UPDATE team_members SET role = ? WHERE team_id = ? AND user_id = ?').run(role, teamId, userId);
+    await db
+      .update(schema.teamMembers)
+      .set({ role })
+      .where(
+        and(
+          eq(schema.teamMembers.team_id, teamId),
+          eq(schema.teamMembers.user_id, userId)
+        )
+      );
 
-    const member = db.prepare(`
-      SELECT
-        u.id,
-        u.name,
-        u.email,
-        u.avatar,
-        tm.role,
-        tm.created_at
-      FROM team_members tm
-      JOIN users u ON tm.user_id = u.id
-      WHERE tm.team_id = ? AND tm.user_id = ?
-    `).get(teamId, userId) as TeamMember;
+    const [member] = await db
+      .select({
+        id: schema.users.id,
+        name: schema.users.name,
+        email: schema.users.email,
+        avatar: schema.users.avatar,
+        role: schema.teamMembers.role,
+        created_at: schema.teamMembers.created_at,
+      })
+      .from(schema.teamMembers)
+      .innerJoin(schema.users, eq(schema.teamMembers.user_id, schema.users.id))
+      .where(
+        and(
+          eq(schema.teamMembers.team_id, teamId),
+          eq(schema.teamMembers.user_id, userId)
+        )
+      );
 
     return NextResponse.json(member);
   } catch (error) {

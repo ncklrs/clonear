@@ -1,14 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
 
-  const ask = db.prepare('SELECT * FROM asks WHERE id = ?').get(id);
+  const ask = await db.query.asks.findFirst({
+    where: eq(schema.asks.id, id),
+  });
 
   if (!ask) {
     return NextResponse.json({ error: 'Ask not found' }, { status: 404 });
@@ -21,46 +24,46 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
   const body = await request.json();
-  const now = new Date().toISOString();
 
-  const updates: string[] = [];
-  const values: unknown[] = [];
+  const updateData: Partial<{
+    title: string;
+    description: string | null;
+    status: string;
+    priority: string;
+    snoozed_until: string | null;
+    issue_id: string | null;
+    updated_at: Date;
+  }> = {
+    updated_at: new Date(),
+  };
 
   if (body.title !== undefined) {
-    updates.push('title = ?');
-    values.push(body.title);
+    updateData.title = body.title;
   }
   if (body.description !== undefined) {
-    updates.push('description = ?');
-    values.push(body.description);
+    updateData.description = body.description;
   }
   if (body.status !== undefined) {
-    updates.push('status = ?');
-    values.push(body.status);
+    updateData.status = body.status;
   }
   if (body.priority !== undefined) {
-    updates.push('priority = ?');
-    values.push(body.priority);
+    updateData.priority = body.priority;
   }
   if (body.snoozed_until !== undefined) {
-    updates.push('snoozed_until = ?');
-    values.push(body.snoozed_until);
+    updateData.snoozed_until = body.snoozed_until;
   }
   if (body.issue_id !== undefined) {
-    updates.push('issue_id = ?');
-    values.push(body.issue_id);
+    updateData.issue_id = body.issue_id;
   }
 
-  updates.push('updated_at = ?');
-  values.push(now);
-  values.push(id);
+  const [updated] = await db
+    .update(schema.asks)
+    .set(updateData)
+    .where(eq(schema.asks.id, id))
+    .returning();
 
-  db.prepare(`UPDATE asks SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-
-  const updated = db.prepare('SELECT * FROM asks WHERE id = ?').get(id);
   return NextResponse.json(updated);
 }
 
@@ -68,10 +71,9 @@ export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
-  const db = getDb();
   const { id } = await params;
 
-  db.prepare('DELETE FROM asks WHERE id = ?').run(id);
+  await db.delete(schema.asks).where(eq(schema.asks.id, id));
 
   return NextResponse.json({ success: true });
 }

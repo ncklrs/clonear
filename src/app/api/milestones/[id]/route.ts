@@ -1,22 +1,31 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const milestone = db.prepare(`
-    SELECT
-      m.*,
-      p.name as project_name,
-      p.color as project_color
-    FROM milestones m
-    LEFT JOIN projects p ON m.project_id = p.id
-    WHERE m.id = ?
-  `).get(id) as Record<string, unknown> | undefined;
+  const [milestone] = await db
+    .select({
+      id: schema.milestones.id,
+      project_id: schema.milestones.project_id,
+      name: schema.milestones.name,
+      description: schema.milestones.description,
+      target_date: schema.milestones.target_date,
+      completed_at: schema.milestones.completed_at,
+      sort_order: schema.milestones.sort_order,
+      created_at: schema.milestones.created_at,
+      updated_at: schema.milestones.updated_at,
+      project_name: schema.projects.name,
+      project_color: schema.projects.color,
+    })
+    .from(schema.milestones)
+    .leftJoin(schema.projects, eq(schema.milestones.project_id, schema.projects.id))
+    .where(eq(schema.milestones.id, id));
 
   if (!milestone) {
     return NextResponse.json({ error: 'Milestone not found' }, { status: 404 });
@@ -40,65 +49,59 @@ export async function PATCH(
 ) {
   const { id } = await params;
   const body = await request.json();
-  const db = getDb();
 
-  const current = db.prepare('SELECT * FROM milestones WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  const current = await db.query.milestones.findFirst({
+    where: eq(schema.milestones.id, id),
+  });
+
   if (!current) {
     return NextResponse.json({ error: 'Milestone not found' }, { status: 404 });
   }
 
-  const updates: string[] = [];
-  const updateParams: unknown[] = [];
+  const updateData: Partial<typeof schema.milestones.$inferInsert> = {};
 
-  if (body.name !== undefined) {
-    updates.push('name = ?');
-    updateParams.push(body.name);
-  }
-  if (body.description !== undefined) {
-    updates.push('description = ?');
-    updateParams.push(body.description);
-  }
-  if ('target_date' in body) {
-    updates.push('target_date = ?');
-    updateParams.push(body.target_date || null);
-  }
-  if ('completed_at' in body) {
-    updates.push('completed_at = ?');
-    updateParams.push(body.completed_at || null);
-  }
-  if (body.sort_order !== undefined) {
-    updates.push('sort_order = ?');
-    updateParams.push(body.sort_order);
-  }
+  if (body.name !== undefined) updateData.name = body.name;
+  if (body.description !== undefined) updateData.description = body.description;
+  if ('target_date' in body) updateData.target_date = body.target_date || null;
+  if ('completed_at' in body) updateData.completed_at = body.completed_at || null;
+  if (body.sort_order !== undefined) updateData.sort_order = body.sort_order;
+
   if ('project_id' in body) {
     // Verify the project exists if changing
     if (body.project_id) {
-      const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(body.project_id);
+      const project = await db.query.projects.findFirst({
+        where: eq(schema.projects.id, body.project_id),
+        columns: { id: true },
+      });
       if (!project) {
         return NextResponse.json({ error: 'Project not found' }, { status: 404 });
       }
     }
-    updates.push('project_id = ?');
-    updateParams.push(body.project_id);
+    updateData.project_id = body.project_id;
   }
 
-  if (updates.length > 0) {
-    updates.push('updated_at = ?');
-    updateParams.push(new Date().toISOString());
-    updateParams.push(id);
-
-    db.prepare(`UPDATE milestones SET ${updates.join(', ')} WHERE id = ?`).run(...updateParams);
+  if (Object.keys(updateData).length > 0) {
+    updateData.updated_at = new Date();
+    await db.update(schema.milestones).set(updateData).where(eq(schema.milestones.id, id));
   }
 
-  const milestone = db.prepare(`
-    SELECT
-      m.*,
-      p.name as project_name,
-      p.color as project_color
-    FROM milestones m
-    LEFT JOIN projects p ON m.project_id = p.id
-    WHERE m.id = ?
-  `).get(id) as Record<string, unknown>;
+  const [milestone] = await db
+    .select({
+      id: schema.milestones.id,
+      project_id: schema.milestones.project_id,
+      name: schema.milestones.name,
+      description: schema.milestones.description,
+      target_date: schema.milestones.target_date,
+      completed_at: schema.milestones.completed_at,
+      sort_order: schema.milestones.sort_order,
+      created_at: schema.milestones.created_at,
+      updated_at: schema.milestones.updated_at,
+      project_name: schema.projects.name,
+      project_color: schema.projects.color,
+    })
+    .from(schema.milestones)
+    .leftJoin(schema.projects, eq(schema.milestones.project_id, schema.projects.id))
+    .where(eq(schema.milestones.id, id));
 
   const transformed = {
     ...milestone,
@@ -117,14 +120,17 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const milestone = db.prepare('SELECT id FROM milestones WHERE id = ?').get(id);
+  const milestone = await db.query.milestones.findFirst({
+    where: eq(schema.milestones.id, id),
+    columns: { id: true },
+  });
+
   if (!milestone) {
     return NextResponse.json({ error: 'Milestone not found' }, { status: 404 });
   }
 
-  db.prepare('DELETE FROM milestones WHERE id = ?').run(id);
+  await db.delete(schema.milestones).where(eq(schema.milestones.id, id));
 
   return NextResponse.json({ success: true });
 }

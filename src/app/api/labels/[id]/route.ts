@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface RouteParams {
   params: Promise<{ id: string }>;
@@ -9,8 +11,10 @@ interface RouteParams {
 export async function GET(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
-    const db = getDb();
-    const label = db.prepare('SELECT * FROM labels WHERE id = ?').get(id);
+
+    const label = await db.query.labels.findFirst({
+      where: eq(schema.labels.id, id),
+    });
 
     if (!label) {
       return NextResponse.json({ error: 'Label not found' }, { status: 404 });
@@ -33,40 +37,38 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
     const body = await request.json();
     const { name, color } = body;
 
-    const db = getDb();
-
     // Check if label exists
-    const existing = db.prepare('SELECT * FROM labels WHERE id = ?').get(id);
+    const existing = await db.query.labels.findFirst({
+      where: eq(schema.labels.id, id),
+    });
+
     if (!existing) {
       return NextResponse.json({ error: 'Label not found' }, { status: 404 });
     }
 
-    // Build update query
-    const updates: string[] = [];
-    const values: unknown[] = [];
+    // Build update object
+    const updates: Partial<typeof schema.labels.$inferInsert> = {};
 
     if (name !== undefined) {
-      updates.push('name = ?');
-      values.push(name);
+      updates.name = name;
     }
     if (color !== undefined) {
-      updates.push('color = ?');
-      values.push(color);
+      updates.color = color;
     }
 
-    if (updates.length === 0) {
+    if (Object.keys(updates).length === 0) {
       return NextResponse.json(
         { error: 'No fields to update' },
         { status: 400 }
       );
     }
 
-    values.push(id);
-    db.prepare(`UPDATE labels SET ${updates.join(', ')} WHERE id = ?`).run(
-      ...values
-    );
+    const [label] = await db
+      .update(schema.labels)
+      .set(updates)
+      .where(eq(schema.labels.id, id))
+      .returning();
 
-    const label = db.prepare('SELECT * FROM labels WHERE id = ?').get(id);
     return NextResponse.json(label);
   } catch (error) {
     console.error('Error updating label:', error);
@@ -81,19 +83,25 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
 export async function DELETE(request: NextRequest, { params }: RouteParams) {
   try {
     const { id } = await params;
-    const db = getDb();
 
     // Check if label exists
-    const existing = db.prepare('SELECT * FROM labels WHERE id = ?').get(id);
+    const existing = await db.query.labels.findFirst({
+      where: eq(schema.labels.id, id),
+    });
+
     if (!existing) {
       return NextResponse.json({ error: 'Label not found' }, { status: 404 });
     }
 
     // Remove label from all issues first (issue_labels table)
-    db.prepare('DELETE FROM issue_labels WHERE label_id = ?').run(id);
+    await db
+      .delete(schema.issueLabels)
+      .where(eq(schema.issueLabels.label_id, id));
 
     // Delete the label
-    db.prepare('DELETE FROM labels WHERE id = ?').run(id);
+    await db
+      .delete(schema.labels)
+      .where(eq(schema.labels.id, id));
 
     return NextResponse.json({ success: true });
   } catch (error) {

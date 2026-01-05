@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq, asc, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface TeamMember {
   id: string;
@@ -7,7 +9,7 @@ interface TeamMember {
   email: string;
   avatar: string | null;
   role: string;
-  created_at: string;
+  created_at: Date | null;
 }
 
 export async function GET(
@@ -15,9 +17,10 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(id);
+  const team = await db.query.teams.findFirst({
+    where: eq(schema.teams.id, id),
+  });
 
   if (!team) {
     return NextResponse.json(
@@ -26,26 +29,27 @@ export async function GET(
     );
   }
 
-  // Get team members with their details
-  const members = db.prepare(`
-    SELECT
-      u.id,
-      u.name,
-      u.email,
-      u.avatar,
-      tm.role,
-      tm.created_at
-    FROM team_members tm
-    JOIN users u ON tm.user_id = u.id
-    WHERE tm.team_id = ?
-    ORDER BY
-      CASE tm.role
+  // Get team members with their details using a custom sort for role
+  const members = await db
+    .select({
+      id: schema.users.id,
+      name: schema.users.name,
+      email: schema.users.email,
+      avatar: schema.users.avatar,
+      role: schema.teamMembers.role,
+      created_at: schema.teamMembers.created_at,
+    })
+    .from(schema.teamMembers)
+    .innerJoin(schema.users, eq(schema.teamMembers.user_id, schema.users.id))
+    .where(eq(schema.teamMembers.team_id, id))
+    .orderBy(
+      sql`CASE ${schema.teamMembers.role}
         WHEN 'owner' THEN 1
         WHEN 'admin' THEN 2
         ELSE 3
-      END,
-      tm.created_at ASC
-  `).all(id) as TeamMember[];
+      END`,
+      asc(schema.teamMembers.created_at)
+    );
 
   return NextResponse.json({ ...team, members });
 }
@@ -59,9 +63,10 @@ export async function PATCH(
     const body = await request.json();
     const { name, key, color, icon } = body;
 
-    const db = getDb();
+    const existingTeam = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, id),
+    });
 
-    const existingTeam = db.prepare('SELECT * FROM teams WHERE id = ?').get(id);
     if (!existingTeam) {
       return NextResponse.json(
         { error: 'Team not found' },
@@ -71,8 +76,12 @@ export async function PATCH(
 
     // If key is being changed, check for uniqueness
     if (key) {
-      const teamWithKey = db.prepare('SELECT id FROM teams WHERE key = ? AND id != ?').get(key, id);
-      if (teamWithKey) {
+      const teamWithKey = await db.query.teams.findFirst({
+        where: eq(schema.teams.key, key),
+        columns: { id: true },
+      });
+
+      if (teamWithKey && teamWithKey.id !== id) {
         return NextResponse.json(
           { error: 'A team with this key already exists' },
           { status: 400 }
@@ -80,37 +89,34 @@ export async function PATCH(
       }
     }
 
-    const updates: string[] = [];
-    const values: (string | null)[] = [];
+    const updates: Partial<typeof schema.teams.$inferInsert> = {};
 
     if (name !== undefined) {
-      updates.push('name = ?');
-      values.push(name);
+      updates.name = name;
     }
     if (key !== undefined) {
-      updates.push('key = ?');
-      values.push(key.toUpperCase());
+      updates.key = key.toUpperCase();
     }
     if (color !== undefined) {
-      updates.push('color = ?');
-      values.push(color);
+      updates.color = color;
     }
     if (icon !== undefined) {
-      updates.push('icon = ?');
-      values.push(icon);
+      updates.icon = icon;
     }
 
-    if (updates.length === 0) {
+    if (Object.keys(updates).length === 0) {
       return NextResponse.json(
         { error: 'No fields to update' },
         { status: 400 }
       );
     }
 
-    values.push(id);
-    db.prepare(`UPDATE teams SET ${updates.join(', ')} WHERE id = ?`).run(...values);
+    const [team] = await db
+      .update(schema.teams)
+      .set(updates)
+      .where(eq(schema.teams.id, id))
+      .returning();
 
-    const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(id);
     return NextResponse.json(team);
   } catch (error) {
     console.error('Error updating team:', error);
@@ -127,9 +133,11 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
-    const db = getDb();
 
-    const existingTeam = db.prepare('SELECT * FROM teams WHERE id = ?').get(id);
+    const existingTeam = await db.query.teams.findFirst({
+      where: eq(schema.teams.id, id),
+    });
+
     if (!existingTeam) {
       return NextResponse.json(
         { error: 'Team not found' },
@@ -138,60 +146,117 @@ export async function DELETE(
     }
 
     // Get all issues for this team to handle them properly
-    const issues = db.prepare('SELECT id FROM issues WHERE team_id = ?').all(id) as { id: string }[];
+    const issues = await db
+      .select({ id: schema.issues.id })
+      .from(schema.issues)
+      .where(eq(schema.issues.team_id, id));
 
     // Delete related data in proper order to avoid foreign key constraint issues
     for (const issue of issues) {
       // Delete issue relations
-      db.prepare('DELETE FROM issue_relations WHERE issue_id = ? OR related_issue_id = ?').run(issue.id, issue.id);
+      await db
+        .delete(schema.issueRelationsTable)
+        .where(eq(schema.issueRelationsTable.issue_id, issue.id));
+      await db
+        .delete(schema.issueRelationsTable)
+        .where(eq(schema.issueRelationsTable.related_issue_id, issue.id));
       // Delete issue labels
-      db.prepare('DELETE FROM issue_labels WHERE issue_id = ?').run(issue.id);
+      await db
+        .delete(schema.issueLabels)
+        .where(eq(schema.issueLabels.issue_id, issue.id));
       // Delete comments
-      db.prepare('DELETE FROM comments WHERE issue_id = ?').run(issue.id);
+      await db
+        .delete(schema.comments)
+        .where(eq(schema.comments.issue_id, issue.id));
       // Delete activities
-      db.prepare('DELETE FROM activities WHERE issue_id = ?').run(issue.id);
+      await db
+        .delete(schema.activities)
+        .where(eq(schema.activities.issue_id, issue.id));
       // Delete GitHub related data
-      db.prepare('DELETE FROM github_pull_requests WHERE issue_id = ?').run(issue.id);
-      db.prepare('DELETE FROM github_commits WHERE issue_id = ?').run(issue.id);
+      await db
+        .delete(schema.githubPullRequests)
+        .where(eq(schema.githubPullRequests.issue_id, issue.id));
+      await db
+        .delete(schema.githubCommits)
+        .where(eq(schema.githubCommits.issue_id, issue.id));
     }
 
     // Delete issues
-    db.prepare('DELETE FROM issues WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.issues)
+      .where(eq(schema.issues.team_id, id));
 
     // Delete cycles
-    db.prepare('DELETE FROM cycles WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.cycles)
+      .where(eq(schema.cycles.team_id, id));
 
     // Delete projects belonging to this team
-    const projects = db.prepare('SELECT id FROM projects WHERE team_id = ?').all(id) as { id: string }[];
+    const projects = await db
+      .select({ id: schema.projects.id })
+      .from(schema.projects)
+      .where(eq(schema.projects.team_id, id));
+
     for (const project of projects) {
-      db.prepare('DELETE FROM milestones WHERE project_id = ?').run(project.id);
-      db.prepare('DELETE FROM project_dependencies WHERE project_id = ? OR depends_on_id = ?').run(project.id, project.id);
+      await db
+        .delete(schema.milestones)
+        .where(eq(schema.milestones.project_id, project.id));
+      await db
+        .delete(schema.projectDependencies)
+        .where(eq(schema.projectDependencies.project_id, project.id));
+      await db
+        .delete(schema.projectDependencies)
+        .where(eq(schema.projectDependencies.depends_on_id, project.id));
     }
-    db.prepare('DELETE FROM projects WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.projects)
+      .where(eq(schema.projects.team_id, id));
 
     // Delete labels
-    db.prepare('DELETE FROM labels WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.labels)
+      .where(eq(schema.labels.team_id, id));
 
     // Delete issue counter
-    db.prepare('DELETE FROM issue_counters WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.issueCounters)
+      .where(eq(schema.issueCounters.team_id, id));
 
     // Delete GitHub related data
-    db.prepare('DELETE FROM github_automations WHERE team_id = ?').run(id);
-    db.prepare('DELETE FROM github_repos WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.githubAutomations)
+      .where(eq(schema.githubAutomations.team_id, id));
+    await db
+      .delete(schema.githubRepos)
+      .where(eq(schema.githubRepos.team_id, id));
 
     // Delete asks related data
-    const asks = db.prepare('SELECT id FROM asks WHERE team_id = ?').all(id) as { id: string }[];
+    const asks = await db
+      .select({ id: schema.asks.id })
+      .from(schema.asks)
+      .where(eq(schema.asks.team_id, id));
+
     for (const ask of asks) {
-      db.prepare('DELETE FROM ask_comments WHERE ask_id = ?').run(ask.id);
+      await db
+        .delete(schema.askComments)
+        .where(eq(schema.askComments.ask_id, ask.id));
     }
-    db.prepare('DELETE FROM asks WHERE team_id = ?').run(id);
-    db.prepare('DELETE FROM ask_channels WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.asks)
+      .where(eq(schema.asks.team_id, id));
+    await db
+      .delete(schema.askChannels)
+      .where(eq(schema.askChannels.team_id, id));
 
     // Delete team members (should cascade, but let's be explicit)
-    db.prepare('DELETE FROM team_members WHERE team_id = ?').run(id);
+    await db
+      .delete(schema.teamMembers)
+      .where(eq(schema.teamMembers.team_id, id));
 
     // Finally, delete the team
-    db.prepare('DELETE FROM teams WHERE id = ?').run(id);
+    await db
+      .delete(schema.teams)
+      .where(eq(schema.teams.id, id));
 
     return NextResponse.json({ success: true });
   } catch (error) {

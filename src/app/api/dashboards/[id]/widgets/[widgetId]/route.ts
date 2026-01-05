@@ -1,40 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
-
-interface WidgetRow {
-  id: string;
-  dashboard_id: string;
-  type: string;
-  chart_type: string | null;
-  metric: string;
-  title: string | null;
-  filters: string;
-  group_by: string | null;
-  time_range: string;
-  position_x: number;
-  position_y: number;
-  width: number;
-  height: number;
-  created_at: string;
-}
+import { db } from '@/lib/db';
+import { eq, and } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string; widgetId: string }> }
 ) {
   const { id: dashboardId, widgetId } = await params;
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(dashboardId);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, dashboardId),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
-  const widget = db.prepare(`
-    SELECT * FROM dashboard_widgets
-    WHERE id = ? AND dashboard_id = ?
-  `).get(widgetId, dashboardId) as WidgetRow | undefined;
+  const widget = await db.query.dashboardWidgets.findFirst({
+    where: and(
+      eq(schema.dashboardWidgets.id, widgetId),
+      eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+    ),
+  });
 
   if (!widget) {
     return NextResponse.json({ error: 'Widget not found' }, { status: 404 });
@@ -64,25 +54,30 @@ export async function PATCH(
 ) {
   const { id: dashboardId, widgetId } = await params;
   const body = await request.json();
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(dashboardId);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, dashboardId),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
   // Check if widget exists
-  const current = db.prepare(`
-    SELECT * FROM dashboard_widgets WHERE id = ? AND dashboard_id = ?
-  `).get(widgetId, dashboardId) as WidgetRow | undefined;
+  const current = await db.query.dashboardWidgets.findFirst({
+    where: and(
+      eq(schema.dashboardWidgets.id, widgetId),
+      eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+    ),
+  });
 
   if (!current) {
     return NextResponse.json({ error: 'Widget not found' }, { status: 404 });
   }
 
-  const updates: string[] = [];
-  const updateParams: unknown[] = [];
+  const updates: Partial<typeof schema.dashboardWidgets.$inferInsert> = {};
 
   // Validate and update type
   if (body.type !== undefined) {
@@ -90,8 +85,7 @@ export async function PATCH(
     if (!validTypes.includes(body.type)) {
       return NextResponse.json({ error: 'Invalid widget type' }, { status: 400 });
     }
-    updates.push('type = ?');
-    updateParams.push(body.type);
+    updates.type = body.type;
   }
 
   // Validate and update chartType
@@ -100,8 +94,7 @@ export async function PATCH(
     if (body.chartType !== null && !validChartTypes.includes(body.chartType)) {
       return NextResponse.json({ error: 'Invalid chart type' }, { status: 400 });
     }
-    updates.push('chart_type = ?');
-    updateParams.push(body.chartType);
+    updates.chart_type = body.chartType;
   }
 
   // Validate and update metric
@@ -110,13 +103,11 @@ export async function PATCH(
     if (!validMetrics.includes(body.metric)) {
       return NextResponse.json({ error: 'Invalid metric type' }, { status: 400 });
     }
-    updates.push('metric = ?');
-    updateParams.push(body.metric);
+    updates.metric = body.metric;
   }
 
   if (body.title !== undefined) {
-    updates.push('title = ?');
-    updateParams.push(body.title);
+    updates.title = body.title;
   }
 
   // Handle filters
@@ -127,8 +118,7 @@ export async function PATCH(
     } else {
       filters = JSON.stringify(body.filters);
     }
-    updates.push('filters = ?');
-    updateParams.push(filters);
+    updates.filters = filters;
   }
 
   // Validate and update groupBy
@@ -137,8 +127,7 @@ export async function PATCH(
     if (body.groupBy !== null && !validGroupBy.includes(body.groupBy)) {
       return NextResponse.json({ error: 'Invalid groupBy value' }, { status: 400 });
     }
-    updates.push('group_by = ?');
-    updateParams.push(body.groupBy);
+    updates.group_by = body.groupBy;
   }
 
   // Validate and update timeRange
@@ -147,58 +136,62 @@ export async function PATCH(
     if (!validTimeRanges.includes(body.timeRange)) {
       return NextResponse.json({ error: 'Invalid time range' }, { status: 400 });
     }
-    updates.push('time_range = ?');
-    updateParams.push(body.timeRange);
+    updates.time_range = body.timeRange;
   }
 
   // Position updates
   if (body.positionX !== undefined) {
-    updates.push('position_x = ?');
-    updateParams.push(body.positionX);
+    updates.position_x = body.positionX;
   }
   if (body.positionY !== undefined) {
-    updates.push('position_y = ?');
-    updateParams.push(body.positionY);
+    updates.position_y = body.positionY;
   }
   if (body.width !== undefined) {
-    updates.push('width = ?');
-    updateParams.push(body.width);
+    updates.width = body.width;
   }
   if (body.height !== undefined) {
-    updates.push('height = ?');
-    updateParams.push(body.height);
+    updates.height = body.height;
   }
 
-  if (updates.length > 0) {
-    updateParams.push(widgetId);
-    updateParams.push(dashboardId);
-
-    db.prepare(`UPDATE dashboard_widgets SET ${updates.join(', ')} WHERE id = ? AND dashboard_id = ?`).run(...updateParams);
+  if (Object.keys(updates).length > 0) {
+    await db
+      .update(schema.dashboardWidgets)
+      .set(updates)
+      .where(and(
+        eq(schema.dashboardWidgets.id, widgetId),
+        eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+      ));
 
     // Update the dashboard's updated_at timestamp
-    const now = new Date().toISOString();
-    db.prepare('UPDATE dashboards SET updated_at = ? WHERE id = ?').run(now, dashboardId);
+    const now = new Date();
+    await db
+      .update(schema.dashboards)
+      .set({ updated_at: now })
+      .where(eq(schema.dashboards.id, dashboardId));
   }
 
-  const widget = db.prepare(`
-    SELECT * FROM dashboard_widgets WHERE id = ? AND dashboard_id = ?
-  `).get(widgetId, dashboardId) as WidgetRow;
+  const widget = await db.query.dashboardWidgets.findFirst({
+    where: and(
+      eq(schema.dashboardWidgets.id, widgetId),
+      eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+    ),
+  });
 
   return NextResponse.json({
-    id: widget.id,
-    dashboardId: widget.dashboard_id,
-    type: widget.type,
-    chartType: widget.chart_type,
-    metric: widget.metric,
-    title: widget.title,
-    filters: widget.filters,
-    groupBy: widget.group_by,
-    timeRange: widget.time_range,
-    positionX: widget.position_x,
-    positionY: widget.position_y,
-    width: widget.width,
-    height: widget.height,
-    createdAt: widget.created_at,
+    id: widget!.id,
+    dashboardId: widget!.dashboard_id,
+    type: widget!.type,
+    chartType: widget!.chart_type,
+    metric: widget!.metric,
+    title: widget!.title,
+    filters: widget!.filters,
+    groupBy: widget!.group_by,
+    timeRange: widget!.time_range,
+    positionX: widget!.position_x,
+    positionY: widget!.position_y,
+    width: widget!.width,
+    height: widget!.height,
+    createdAt: widget!.created_at,
   });
 }
 
@@ -207,28 +200,43 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string; widgetId: string }> }
 ) {
   const { id: dashboardId, widgetId } = await params;
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(dashboardId);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, dashboardId),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
   // Check if widget exists
-  const widget = db.prepare(`
-    SELECT id FROM dashboard_widgets WHERE id = ? AND dashboard_id = ?
-  `).get(widgetId, dashboardId);
+  const widget = await db.query.dashboardWidgets.findFirst({
+    where: and(
+      eq(schema.dashboardWidgets.id, widgetId),
+      eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+    ),
+    columns: { id: true },
+  });
 
   if (!widget) {
     return NextResponse.json({ error: 'Widget not found' }, { status: 404 });
   }
 
-  db.prepare('DELETE FROM dashboard_widgets WHERE id = ? AND dashboard_id = ?').run(widgetId, dashboardId);
+  await db
+    .delete(schema.dashboardWidgets)
+    .where(and(
+      eq(schema.dashboardWidgets.id, widgetId),
+      eq(schema.dashboardWidgets.dashboard_id, dashboardId)
+    ));
 
   // Update the dashboard's updated_at timestamp
-  const now = new Date().toISOString();
-  db.prepare('UPDATE dashboards SET updated_at = ? WHERE id = ?').run(now, dashboardId);
+  const now = new Date();
+  await db
+    .update(schema.dashboards)
+    .set({ updated_at: now })
+    .where(eq(schema.dashboards.id, dashboardId));
 
   return NextResponse.json({ success: true });
 }

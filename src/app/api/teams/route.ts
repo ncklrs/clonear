@@ -1,17 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, sql, asc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET() {
-  const db = getDb();
-  const teams = db.prepare(`
-    SELECT
-      t.*,
-      COUNT(tm.user_id) as member_count
-    FROM teams t
-    LEFT JOIN team_members tm ON t.id = tm.team_id
-    GROUP BY t.id
-    ORDER BY t.created_at ASC
-  `).all();
+  const teams = await db
+    .select({
+      id: schema.teams.id,
+      name: schema.teams.name,
+      key: schema.teams.key,
+      icon: schema.teams.icon,
+      color: schema.teams.color,
+      created_at: schema.teams.created_at,
+      member_count: sql<number>`COUNT(${schema.teamMembers.user_id})`,
+    })
+    .from(schema.teams)
+    .leftJoin(schema.teamMembers, eq(schema.teams.id, schema.teamMembers.team_id))
+    .groupBy(schema.teams.id)
+    .orderBy(asc(schema.teams.created_at));
+
   return NextResponse.json(teams);
 }
 
@@ -27,11 +34,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const db = getDb();
     const id = generateId();
 
     // Check if key already exists
-    const existingTeam = db.prepare('SELECT id FROM teams WHERE key = ?').get(key);
+    const existingTeam = await db.query.teams.findFirst({
+      where: eq(schema.teams.key, key),
+      columns: { id: true },
+    });
+
     if (existingTeam) {
       return NextResponse.json(
         { error: 'A team with this key already exists' },
@@ -39,18 +49,23 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    db.prepare(`
-      INSERT INTO teams (id, name, key, icon, color)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(id, name, key.toUpperCase(), icon || null, color);
+    const [team] = await db
+      .insert(schema.teams)
+      .values({
+        id,
+        name,
+        key: key.toUpperCase(),
+        icon: icon || null,
+        color,
+      })
+      .returning();
 
     // Initialize issue counter for the team
-    db.prepare(`
-      INSERT INTO issue_counters (team_id, counter)
-      VALUES (?, 0)
-    `).run(id);
+    await db.insert(schema.issueCounters).values({
+      team_id: id,
+      counter: 0,
+    });
 
-    const team = db.prepare('SELECT * FROM teams WHERE id = ?').get(id);
     return NextResponse.json(team, { status: 201 });
   } catch (error) {
     console.error('Error creating team:', error);

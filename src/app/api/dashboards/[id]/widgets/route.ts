@@ -1,41 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
-
-interface WidgetRow {
-  id: string;
-  dashboard_id: string;
-  type: string;
-  chart_type: string | null;
-  metric: string;
-  title: string | null;
-  filters: string;
-  group_by: string | null;
-  time_range: string;
-  position_x: number;
-  position_y: number;
-  width: number;
-  height: number;
-  created_at: string;
-}
+import { db, generateId } from '@/lib/db';
+import { eq } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id: dashboardId } = await params;
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(dashboardId);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, dashboardId),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
-  const widgets = db.prepare(`
-    SELECT * FROM dashboard_widgets
-    WHERE dashboard_id = ?
-    ORDER BY position_y ASC, position_x ASC
-  `).all(dashboardId) as WidgetRow[];
+  const widgets = await db
+    .select()
+    .from(schema.dashboardWidgets)
+    .where(eq(schema.dashboardWidgets.dashboard_id, dashboardId))
+    .orderBy(schema.dashboardWidgets.position_y, schema.dashboardWidgets.position_x);
 
   const transformed = widgets.map(widget => ({
     id: widget.id,
@@ -63,16 +51,19 @@ export async function POST(
 ) {
   const { id: dashboardId } = await params;
   const body = await request.json();
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(dashboardId);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, dashboardId),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
   // Validate widget type
   const validTypes = ['chart', 'metric', 'table'];
@@ -124,33 +115,28 @@ export async function POST(
   const width = body.width ?? 6;
   const height = body.height ?? 4;
 
-  db.prepare(`
-    INSERT INTO dashboard_widgets (
-      id, dashboard_id, type, chart_type, metric, title, filters, group_by, time_range,
-      position_x, position_y, width, height, created_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+  const [widget] = await db.insert(schema.dashboardWidgets).values({
     id,
-    dashboardId,
+    dashboard_id: dashboardId,
     type,
-    type === 'chart' ? chartType : null,
+    chart_type: type === 'chart' ? chartType : null,
     metric,
-    body.title || null,
+    title: body.title || null,
     filters,
-    body.groupBy || null,
-    timeRange,
-    positionX,
-    positionY,
+    group_by: body.groupBy || null,
+    time_range: timeRange,
+    position_x: positionX,
+    position_y: positionY,
     width,
     height,
-    now
-  );
+    created_at: now,
+  }).returning();
 
   // Update the dashboard's updated_at timestamp
-  db.prepare('UPDATE dashboards SET updated_at = ? WHERE id = ?').run(now, dashboardId);
-
-  const widget = db.prepare('SELECT * FROM dashboard_widgets WHERE id = ?').get(id) as WidgetRow;
+  await db
+    .update(schema.dashboards)
+    .set({ updated_at: now })
+    .where(eq(schema.dashboards.id, dashboardId));
 
   return NextResponse.json({
     id: widget.id,

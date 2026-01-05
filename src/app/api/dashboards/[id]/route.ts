@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq, and, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface DashboardRow {
   id: string;
@@ -7,14 +9,14 @@ interface DashboardRow {
   description: string | null;
   owner_id: string | null;
   team_id: string | null;
-  is_shared: number;
+  is_shared: boolean;
   layout: string;
   created_at: string;
   updated_at: string;
-  widget_count?: number;
-  owner_name?: string;
-  owner_email?: string;
-  team_name?: string;
+  widget_count: string;
+  owner_name: string | null;
+  owner_email: string | null;
+  team_name: string | null;
 }
 
 interface WidgetRow {
@@ -39,9 +41,8 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const dashboard = db.prepare(`
+  const result = await db.execute(sql`
     SELECT
       d.*,
       (SELECT COUNT(*) FROM dashboard_widgets WHERE dashboard_id = d.id) as widget_count,
@@ -51,19 +52,21 @@ export async function GET(
     FROM dashboards d
     LEFT JOIN users u ON d.owner_id = u.id
     LEFT JOIN teams t ON d.team_id = t.id
-    WHERE d.id = ?
-  `).get(id) as DashboardRow | undefined;
+    WHERE d.id = ${id}
+  `);
+
+  const dashboard = (result as unknown as DashboardRow[])[0];
 
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
   // Get widgets for the dashboard
-  const widgets = db.prepare(`
-    SELECT * FROM dashboard_widgets
-    WHERE dashboard_id = ?
-    ORDER BY position_y ASC, position_x ASC
-  `).all(id) as WidgetRow[];
+  const widgets = await db
+    .select()
+    .from(schema.dashboardWidgets)
+    .where(eq(schema.dashboardWidgets.dashboard_id, id))
+    .orderBy(schema.dashboardWidgets.position_y, schema.dashboardWidgets.position_x);
 
   const transformedWidgets = widgets.map(widget => ({
     id: widget.id,
@@ -88,11 +91,11 @@ export async function GET(
     description: dashboard.description,
     ownerId: dashboard.owner_id,
     teamId: dashboard.team_id,
-    isShared: dashboard.is_shared === 1,
+    isShared: dashboard.is_shared,
     layout: dashboard.layout,
     createdAt: dashboard.created_at,
     updatedAt: dashboard.updated_at,
-    widgetCount: dashboard.widget_count,
+    widgetCount: Number(dashboard.widget_count),
     owner: dashboard.owner_id ? {
       id: dashboard.owner_id,
       name: dashboard.owner_name,
@@ -112,50 +115,46 @@ export async function PATCH(
 ) {
   const { id } = await params;
   const body = await request.json();
-  const db = getDb();
 
-  const current = db.prepare('SELECT * FROM dashboards WHERE id = ?').get(id) as DashboardRow | undefined;
+  const current = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, id),
+  });
+
   if (!current) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
-  const updates: string[] = [];
-  const updateParams: unknown[] = [];
+  const updates: Partial<typeof schema.dashboards.$inferInsert> = {};
 
   if (body.name !== undefined) {
-    updates.push('name = ?');
-    updateParams.push(body.name);
+    updates.name = body.name;
   }
   if (body.description !== undefined) {
-    updates.push('description = ?');
-    updateParams.push(body.description);
+    updates.description = body.description;
   }
   if (body.isShared !== undefined) {
-    updates.push('is_shared = ?');
-    updateParams.push(body.isShared ? 1 : 0);
+    updates.is_shared = body.isShared;
   }
   if (body.layout !== undefined) {
-    updates.push('layout = ?');
-    updateParams.push(body.layout);
+    updates.layout = body.layout;
   }
   if ('ownerId' in body) {
-    updates.push('owner_id = ?');
-    updateParams.push(body.ownerId || null);
+    updates.owner_id = body.ownerId || null;
   }
   if ('teamId' in body) {
-    updates.push('team_id = ?');
-    updateParams.push(body.teamId || null);
+    updates.team_id = body.teamId || null;
   }
 
-  if (updates.length > 0) {
-    updates.push('updated_at = ?');
-    updateParams.push(new Date().toISOString());
-    updateParams.push(id);
+  if (Object.keys(updates).length > 0) {
+    updates.updated_at = new Date();
 
-    db.prepare(`UPDATE dashboards SET ${updates.join(', ')} WHERE id = ?`).run(...updateParams);
+    await db
+      .update(schema.dashboards)
+      .set(updates)
+      .where(eq(schema.dashboards.id, id));
   }
 
-  const dashboard = db.prepare(`
+  const result = await db.execute(sql`
     SELECT
       d.*,
       (SELECT COUNT(*) FROM dashboard_widgets WHERE dashboard_id = d.id) as widget_count,
@@ -165,8 +164,10 @@ export async function PATCH(
     FROM dashboards d
     LEFT JOIN users u ON d.owner_id = u.id
     LEFT JOIN teams t ON d.team_id = t.id
-    WHERE d.id = ?
-  `).get(id) as DashboardRow;
+    WHERE d.id = ${id}
+  `);
+
+  const dashboard = (result as unknown as DashboardRow[])[0];
 
   return NextResponse.json({
     id: dashboard.id,
@@ -174,11 +175,11 @@ export async function PATCH(
     description: dashboard.description,
     ownerId: dashboard.owner_id,
     teamId: dashboard.team_id,
-    isShared: dashboard.is_shared === 1,
+    isShared: dashboard.is_shared,
     layout: dashboard.layout,
     createdAt: dashboard.created_at,
     updatedAt: dashboard.updated_at,
-    widgetCount: dashboard.widget_count,
+    widgetCount: Number(dashboard.widget_count),
     owner: dashboard.owner_id ? {
       id: dashboard.owner_id,
       name: dashboard.owner_name,
@@ -196,16 +197,19 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
   // Check if dashboard exists
-  const dashboard = db.prepare('SELECT id FROM dashboards WHERE id = ?').get(id);
+  const dashboard = await db.query.dashboards.findFirst({
+    where: eq(schema.dashboards.id, id),
+    columns: { id: true },
+  });
+
   if (!dashboard) {
     return NextResponse.json({ error: 'Dashboard not found' }, { status: 404 });
   }
 
   // Delete the dashboard (widgets will be cascade deleted due to foreign key constraint)
-  db.prepare('DELETE FROM dashboards WHERE id = ?').run(id);
+  await db.delete(schema.dashboards).where(eq(schema.dashboards.id, id));
 
   return NextResponse.json({ success: true });
 }

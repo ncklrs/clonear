@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb } from '@/lib/db';
+import { db } from '@/lib/db';
+import { eq, asc } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface UserWithTeams {
   id: string;
   name: string;
   email: string;
   avatar: string | null;
-  settings: string;
-  created_at: string;
+  settings: string | null;
+  created_at: Date | null;
   teams: Array<{
     id: string;
     name: string;
@@ -22,13 +24,18 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const { id } = await params;
-  const db = getDb();
 
-  const user = db.prepare(`
-    SELECT id, name, email, avatar, settings, created_at
-    FROM users
-    WHERE id = ?
-  `).get(id) as Omit<UserWithTeams, 'teams'> | undefined;
+  const user = await db.query.users.findFirst({
+    where: eq(schema.users.id, id),
+    columns: {
+      id: true,
+      name: true,
+      email: true,
+      avatar: true,
+      settings: true,
+      created_at: true,
+    },
+  });
 
   if (!user) {
     return NextResponse.json(
@@ -38,18 +45,18 @@ export async function GET(
   }
 
   // Get teams the user belongs to
-  const teams = db.prepare(`
-    SELECT
-      t.id,
-      t.name,
-      t.key,
-      t.color,
-      tm.role
-    FROM team_members tm
-    JOIN teams t ON tm.team_id = t.id
-    WHERE tm.user_id = ?
-    ORDER BY t.name ASC
-  `).all(id) as UserWithTeams['teams'];
+  const teams = await db
+    .select({
+      id: schema.teams.id,
+      name: schema.teams.name,
+      key: schema.teams.key,
+      color: schema.teams.color,
+      role: schema.teamMembers.role,
+    })
+    .from(schema.teamMembers)
+    .innerJoin(schema.teams, eq(schema.teamMembers.team_id, schema.teams.id))
+    .where(eq(schema.teamMembers.user_id, id))
+    .orderBy(asc(schema.teams.name));
 
   // Parse settings JSON
   let parsedSettings = {};
@@ -75,9 +82,10 @@ export async function PATCH(
     const body = await request.json();
     const { name, email, avatar, settings, currentPassword, newPassword } = body;
 
-    const db = getDb();
+    const existingUser = await db.query.users.findFirst({
+      where: eq(schema.users.id, id),
+    });
 
-    const existingUser = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
     if (!existingUser) {
       return NextResponse.json(
         { error: 'User not found' },
@@ -109,8 +117,12 @@ export async function PATCH(
 
     // If email is being changed, check for uniqueness
     if (email) {
-      const userWithEmail = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(email, id);
-      if (userWithEmail) {
+      const userWithEmail = await db.query.users.findFirst({
+        where: eq(schema.users.email, email),
+        columns: { id: true },
+      });
+
+      if (userWithEmail && userWithEmail.id !== id) {
         return NextResponse.json(
           { error: 'A user with this email already exists' },
           { status: 400 }
@@ -118,66 +130,65 @@ export async function PATCH(
       }
     }
 
-    const updates: string[] = [];
-    const values: (string | null)[] = [];
+    const updates: Partial<typeof schema.users.$inferInsert> = {};
 
     if (name !== undefined) {
-      updates.push('name = ?');
-      values.push(name);
+      updates.name = name;
     }
     if (email !== undefined) {
-      updates.push('email = ?');
-      values.push(email);
+      updates.email = email;
     }
     if (avatar !== undefined) {
-      updates.push('avatar = ?');
-      values.push(avatar);
+      updates.avatar = avatar;
     }
     if (settings !== undefined) {
-      updates.push('settings = ?');
-      values.push(typeof settings === 'string' ? settings : JSON.stringify(settings));
+      updates.settings = typeof settings === 'string' ? settings : JSON.stringify(settings);
     }
 
-    if (updates.length === 0) {
+    if (Object.keys(updates).length === 0) {
       return NextResponse.json(
         { error: 'No fields to update' },
         { status: 400 }
       );
     }
 
-    values.push(id);
-    db.prepare(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-
-    const user = db.prepare(`
-      SELECT id, name, email, avatar, settings, created_at
-      FROM users
-      WHERE id = ?
-    `).get(id) as Omit<UserWithTeams, 'teams'>;
+    const [updatedUser] = await db
+      .update(schema.users)
+      .set(updates)
+      .where(eq(schema.users.id, id))
+      .returning({
+        id: schema.users.id,
+        name: schema.users.name,
+        email: schema.users.email,
+        avatar: schema.users.avatar,
+        settings: schema.users.settings,
+        created_at: schema.users.created_at,
+      });
 
     // Get teams the user belongs to
-    const teams = db.prepare(`
-      SELECT
-        t.id,
-        t.name,
-        t.key,
-        t.color,
-        tm.role
-      FROM team_members tm
-      JOIN teams t ON tm.team_id = t.id
-      WHERE tm.user_id = ?
-      ORDER BY t.name ASC
-    `).all(id) as UserWithTeams['teams'];
+    const teams = await db
+      .select({
+        id: schema.teams.id,
+        name: schema.teams.name,
+        key: schema.teams.key,
+        color: schema.teams.color,
+        role: schema.teamMembers.role,
+      })
+      .from(schema.teamMembers)
+      .innerJoin(schema.teams, eq(schema.teamMembers.team_id, schema.teams.id))
+      .where(eq(schema.teamMembers.user_id, id))
+      .orderBy(asc(schema.teams.name));
 
     // Parse settings JSON
     let parsedSettings = {};
     try {
-      parsedSettings = JSON.parse(user.settings || '{}');
+      parsedSettings = JSON.parse(updatedUser.settings || '{}');
     } catch {
       parsedSettings = {};
     }
 
     return NextResponse.json({
-      ...user,
+      ...updatedUser,
       settings: parsedSettings,
       teams,
     });

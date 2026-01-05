@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getDb, generateId } from '@/lib/db';
+import { db, generateId } from '@/lib/db';
+import { eq, sql } from 'drizzle-orm';
+import * as schema from '@/lib/db/schema';
 
 interface CommentRow {
   id: string;
@@ -11,7 +13,7 @@ interface CommentRow {
   updated_at: string;
   user_name: string | null;
   user_avatar: string | null;
-  reply_count: number;
+  reply_count: string;
 }
 
 export async function GET(
@@ -19,21 +21,18 @@ export async function GET(
   { params }: { params: Promise<{ issueId: string }> }
 ) {
   const { issueId } = await params;
-  const db = getDb();
 
   // Fetch all comments with reply counts
-  const comments = db
-    .prepare(
-      `SELECT c.*, u.name as user_name, u.avatar as user_avatar,
-              (SELECT COUNT(*) FROM comments r WHERE r.parent_id = c.id) as reply_count
-       FROM comments c
-       LEFT JOIN users u ON c.user_id = u.id
-       WHERE c.issue_id = ?
-       ORDER BY c.created_at ASC`
-    )
-    .all(issueId) as CommentRow[];
+  const comments = await db.execute(sql`
+    SELECT c.*, u.name as user_name, u.avatar as user_avatar,
+           (SELECT COUNT(*) FROM comments r WHERE r.parent_id = c.id) as reply_count
+    FROM comments c
+    LEFT JOIN users u ON c.user_id = u.id
+    WHERE c.issue_id = ${issueId}
+    ORDER BY c.created_at ASC
+  `);
 
-  return NextResponse.json(comments);
+  return NextResponse.json(comments as unknown as CommentRow[]);
 }
 
 export async function POST(
@@ -42,33 +41,40 @@ export async function POST(
 ) {
   const { issueId } = await params;
   const body = await request.json();
-  const db = getDb();
 
   const id = generateId();
-  const now = new Date().toISOString();
+  const now = new Date();
 
   // Default to first user if no userId provided (in a real app, this would come from the session)
-  const defaultUser = db.prepare('SELECT id FROM users LIMIT 1').get() as { id: string } | undefined;
+  const defaultUser = await db.query.users.findFirst({
+    columns: { id: true },
+  });
   const userId = body.userId || defaultUser?.id;
   const parentId = body.parentId || null;
 
-  db.prepare(
-    `INSERT INTO comments (id, issue_id, user_id, parent_id, body, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, issueId, userId, parentId, body.body, now, now);
+  await db.insert(schema.comments).values({
+    id,
+    issue_id: issueId,
+    user_id: userId,
+    parent_id: parentId,
+    body: body.body,
+    created_at: now,
+    updated_at: now,
+  });
 
-  const comment = db
-    .prepare(
-      `SELECT c.*, u.name as user_name, u.avatar as user_avatar,
-              0 as reply_count
-       FROM comments c
-       LEFT JOIN users u ON c.user_id = u.id
-       WHERE c.id = ?`
-    )
-    .get(id);
+  const comment = await db.execute(sql`
+    SELECT c.*, u.name as user_name, u.avatar as user_avatar,
+           0 as reply_count
+    FROM comments c
+    LEFT JOIN users u ON c.user_id = u.id
+    WHERE c.id = ${id}
+  `);
 
   // Update issue's updated_at timestamp
-  db.prepare('UPDATE issues SET updated_at = ? WHERE id = ?').run(now, issueId);
+  await db
+    .update(schema.issues)
+    .set({ updated_at: now })
+    .where(eq(schema.issues.id, issueId));
 
-  return NextResponse.json(comment, { status: 201 });
+  return NextResponse.json((comment as unknown as CommentRow[])[0], { status: 201 });
 }
